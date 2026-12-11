@@ -20,7 +20,7 @@ import math
 from resource_limits import ProcessLimits, ResourceLimits
 
 APP_NAME = 'MP4一拖修复'
-VERSION = '1.2.10'
+VERSION = '1.2.17'
 RESOLUTIONS = {'480p': 480, '720p': 720, '1080p': 1080, '2K': 1440, '4K': 2160}
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 LOG_DIR = (Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else ROOT)/'日志'
@@ -61,21 +61,26 @@ def create_processing_log(prefix, header):
     return path
 
 def unique_output(source, folder=None, original_name=False):
-    # Leave room for suffixes even when the source has a very long Chinese name.
-    stem = source.stem
     folder = Path(folder) if folder else source.parent
+    filename = source.with_suffix('.mp4').name
+    target = folder / filename
+    if not os.path.lexists(target):
+        return target
     if original_name:
-        target = folder/source.with_suffix('.mp4').name
-        if not os.path.lexists(target):
-            return target
+        # Reserve a fresh directory so the original basename can survive a collision.
+        for number in range(10000):
+            subfolder = folder / (f'修复结果（{number}）' if number else '修复结果')
+            try:
+                subfolder.mkdir()
+            except FileExistsError:
+                continue
+            return subfolder / filename
+        raise ConversionError('同名输出文件夹过多，请换一个文件夹。')
+    # Leave room for numeric suffixes when the source name is unusually long.
+    stem = source.stem
     max_stem = min(180, max(24, 235 - len(str(folder))))
     if len(stem) > max_stem:
         stem = stem[:max_stem-9] + '_' + hashlib.sha256(stem.encode()).hexdigest()[:8]
-    if not original_name:
-        stem += '_正常版'
-        target = folder/(stem + '.mp4')
-        if not os.path.lexists(target):
-            return target
     for i in range(1, 10000):
         target = folder/(f'{stem}（{i}）.mp4')
         if not os.path.lexists(target):
@@ -198,10 +203,12 @@ class Engine:
                 limits.close()
             self.process = None
 
-    def probe(self, path, deep=False):
+    def probe(self, path, deep=False, data_hash=False, timeout=60):
         analysis = ['-probesize', '64M', '-analyzeduration', '30000000'] if deep else []
+        if data_hash:
+            analysis += ['-show_data_hash', 'sha256']
         code, out, err = self.capture([self.ffprobe, '-v', 'warning', '-protocol_whitelist', 'file,pipe,crypto']
-                                     +analysis+['-show_format', '-show_streams', '-of', 'json', path])
+                                     +analysis+['-show_format', '-show_streams', '-of', 'json', path], timeout=timeout)
         self.check_cancel()
         if code:
             raise ConversionError('无法读取视频，请确认文件已下载完整。')
@@ -428,11 +435,19 @@ class Engine:
         while True:
             self.check_cancel()
             target = unique_output(source, temp.parent, self.original_name or replace_source)
-            # Windows rename refuses an existing target.
             try:
+                self.check_cancel()
+                # Windows rename refuses an existing target.
                 temp.rename(target)
-            except FileExistsError:
-                continue
+            except (Cancelled, OSError) as exc:
+                if target.parent != temp.parent:
+                    try:
+                        target.parent.rmdir()
+                    except OSError:
+                        pass
+                if isinstance(exc, FileExistsError):
+                    continue
+                raise
             break
         if replace_source:
             try:

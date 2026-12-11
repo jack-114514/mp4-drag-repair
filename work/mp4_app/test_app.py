@@ -22,6 +22,8 @@ assert not results[0]['reencoded_video']
 assert results[1]['reencoded_video'] and results[2]['reencoded_video']
 for r in results:
     assert r['ok'] and pathlib.Path(r['output']).is_file()
+    if pathlib.Path(r['source']).suffix.lower() != '.mp4':
+        assert pathlib.Path(r['output']).name == pathlib.Path(r['source']).with_suffix('.mp4').name
     assert hashlib.sha256(pathlib.Path(r['source']).read_bytes()).hexdigest()==before[r['source']]
     data=json.loads(subprocess.check_output([str(P),'-v','error','-show_streams','-show_format','-of','json',r['output']],creationflags=0x08000000))
     assert data['streams'][0]['codec_name']=='h264'
@@ -35,7 +37,7 @@ repeat=json.loads((T/'repeat.json').read_text(encoding='utf-8'))[0]
 assert repeat['output']!=results[0]['output'] and pathlib.Path(repeat['output']).exists()
 bad=T/'不是视频.txt';bad.write_text('not a video',encoding='utf-8')
 failed=subprocess.run([sys.executable,str(B/'mp4_normalizer.py'),'--batch-test',str(bad),'--result',str(T/'failure.json')])
-assert failed.returncode==1 and not bad.with_name('不是视频_正常版.mp4').exists()
+assert failed.returncode==1 and not bad.with_suffix('.mp4').exists()
 spec=importlib.util.spec_from_file_location('normalizer',B/'mp4_normalizer.py');module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
 engine=module.Engine();engine.stop()
 try:engine.convert(files[0]);raise AssertionError('cancel failed')

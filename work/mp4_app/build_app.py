@@ -16,7 +16,7 @@ spec=f'''# -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_data_files
 a = Analysis([{str(B/'mp4_normalizer.py')!r}], pathex=[{str(B)!r}], binaries=[],
     datas=[({str(B/'tools'/'ffmpeg.exe')!r},'tools'),({str(B/'tools'/'ffprobe.exe')!r},'tools'),
-           ({str(B/'licenses')!r},'licenses'),({str(B/'mp4_normalizer.py')!r},'source'),({str(B/'app_ui.py')!r},'source'),({str(B/'hardware_info.py')!r},'source'),({str(B/'resource_limits.py')!r},'source'),({str(B/'app.ico')!r},'.')]+collect_data_files('tkinterdnd2')+collect_data_files('ttkbootstrap'),
+           ({str(B/'licenses')!r},'licenses'),({str(B/'mp4_normalizer.py')!r},'source'),({str(B/'app_ui.py')!r},'source'),({str(B/'hardware_info.py')!r},'source'),({str(B/'resource_limits.py')!r},'source'),({str(B/'video_split.py')!r},'source'),({str(B/'video_join.py')!r},'source'),({str(B/'video_preview.py')!r},'source'),({str(B/'app.ico')!r},'.')]+collect_data_files('tkinterdnd2')+collect_data_files('ttkbootstrap'),
     hiddenimports=['tkinter','tkinter.ttk','tkinter.filedialog','tkinter.messagebox','tkinterdnd2','ttkbootstrap','app_ui','hardware_info'],
     hookspath=[], hooksconfig={{}}, runtime_hooks=[],
     excludes=['numpy','pandas','matplotlib','scipy','IPython','pytest'], noarchive=False)

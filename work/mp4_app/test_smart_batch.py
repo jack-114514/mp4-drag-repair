@@ -61,7 +61,8 @@ def main():
         for number in (1, 2):
             source = sample('重名.css', ['-f', 'mpegts'])
             result = engine.convert(source)
-            output = folder/f'重名（{number}）.mp4'
+            result_folder = '修复结果' if number == 1 else f'修复结果（{number - 1}）'
+            output = folder / result_folder / '重名.mp4'
             assert Path(result['output']) == output and not source.exists()
             mp4_boxes(output)
             numbered[output] = output.read_bytes()
@@ -86,7 +87,7 @@ def main():
         engine.write_logs = False
         engine.mode = 'encode'
         result = engine.convert(normal)
-        assert Path(result['output']).name == '正常（1）.mp4'
+        assert Path(result['output']) == folder / '修复结果（2）' / '正常.mp4'
         assert result['selected_encoder']['backend'] == 'cpu' and result['log'] is None
 
         # Segment boundaries reset the MPEG-TS continuity counters while keeping
