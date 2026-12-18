@@ -6,6 +6,9 @@ B=pathlib.Path(__file__).resolve().parent
 app_name = 'MP4一拖修复_v'+VERSION
 version_tuple = tuple(map(int, VERSION.split('.')))+(0,)
 folder_build = '--folder' in sys.argv
+source_files = ('mp4_normalizer.py', 'app_ui.py', 'hardware_info.py', 'resource_limits.py',
+                'video_split.py', 'video_join.py', 'video_preview.py', 'video_audio.py')
+source_data = [(str(B / name), 'source') for name in source_files]
 im=Image.new('RGBA',(256,256),(0,0,0,0));d=ImageDraw.Draw(im)
 d.rounded_rectangle((8,8,248,248),48,fill='#2764e7')
 d.rounded_rectangle((45,54,211,181),18,fill='white')
@@ -16,7 +19,7 @@ spec=f'''# -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_data_files
 a = Analysis([{str(B/'mp4_normalizer.py')!r}], pathex=[{str(B)!r}], binaries=[],
     datas=[({str(B/'tools'/'ffmpeg.exe')!r},'tools'),({str(B/'tools'/'ffprobe.exe')!r},'tools'),
-           ({str(B/'licenses')!r},'licenses'),({str(B/'mp4_normalizer.py')!r},'source'),({str(B/'app_ui.py')!r},'source'),({str(B/'hardware_info.py')!r},'source'),({str(B/'resource_limits.py')!r},'source'),({str(B/'video_split.py')!r},'source'),({str(B/'video_join.py')!r},'source'),({str(B/'video_preview.py')!r},'source'),({str(B/'app.ico')!r},'.')]+collect_data_files('tkinterdnd2')+collect_data_files('ttkbootstrap'),
+           ({str(B/'licenses')!r},'licenses'),({str(B/'app.ico')!r},'.')]+{source_data!r}+collect_data_files('tkinterdnd2')+collect_data_files('ttkbootstrap'),
     hiddenimports=['tkinter','tkinter.ttk','tkinter.filedialog','tkinter.messagebox','tkinterdnd2','ttkbootstrap','app_ui','hardware_info'],
     hookspath=[], hooksconfig={{}}, runtime_hooks=[],
     excludes=['numpy','pandas','matplotlib','scipy','IPython','pytest'], noarchive=False)

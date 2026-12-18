@@ -20,11 +20,12 @@ import math
 from resource_limits import ProcessLimits, ResourceLimits
 
 APP_NAME = 'MP4一拖修复'
-VERSION = '1.2.17'
+VERSION = '1.2.19'
 RESOLUTIONS = {'480p': 480, '720p': 720, '1080p': 1080, '2K': 1440, '4K': 2160}
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 LOG_DIR = (Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else ROOT)/'日志'
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
+HARDWARE_ENCODERS = {'h264_nvenc', 'h264_amf', 'h264_qsv'}
 
 class Cancelled(Exception):
     pass
@@ -181,8 +182,10 @@ class Engine:
         start = time.monotonic()
         limits = None
         try:
-            if self.resource_limits.cpu or self.resource_limits.memory:
-                limits = ProcessLimits(p, self.resource_limits)
+            settings = self.resource_limits
+            uses_gpu = any(arg in HARDWARE_ENCODERS for arg in args)
+            if settings.cpu or settings.memory or (settings.gpu and uses_gpu):
+                limits = ProcessLimits(p, settings, uses_gpu)
             while True:
                 try:
                     out, err = p.communicate(timeout=.25)
@@ -237,7 +240,7 @@ class Engine:
         self.process = p
         self.last_stderr = ''
         error_tail = []
-        uses_gpu = any(a in ('h264_nvenc', 'h264_amf', 'h264_qsv') for a in args)
+        uses_gpu = any(arg in HARDWARE_ENCODERS for arg in args)
         limits = None
         error_reader = None
         def collect_errors():

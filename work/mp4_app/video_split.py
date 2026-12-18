@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from resource_limits import ProcessLimits
 
 
 MAX_PARTS = 100
@@ -66,7 +67,11 @@ def byte_balanced_cuts(engine, source, video_index, stream_indices, start, durat
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           creationflags=no_window, text=True, encoding='utf-8', errors='replace') as probe:
         engine.process = probe
+        limits = None
         try:
+            settings = engine.resource_limits
+            if settings.cpu or settings.memory:
+                limits = ProcessLimits(probe, settings)
             for line in probe.stdout:
                 engine.check_cancel()
                 fields = line.strip().split(',', 4)
@@ -81,9 +86,13 @@ def byte_balanced_cuts(engine, source, video_index, stream_indices, start, durat
                 total += int(size)
             code = probe.wait()
             engine.check_cancel()
+            if limits:
+                limits.check_result(code, '')
         finally:
             if probe.poll() is None:
                 probe.kill()
+            if limits:
+                limits.close()
             engine.process = None
     if code or not total or len(times) < count - 1:
         return None

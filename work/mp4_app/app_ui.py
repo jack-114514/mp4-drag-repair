@@ -9,6 +9,7 @@ import queue
 import threading
 import time
 import uuid
+from video_audio import convert_audio
 from video_join import JoinInputError, JoinMissingError, join_video
 from video_preview import HoverPreview
 from video_split import MAX_PARTS, split_video
@@ -17,7 +18,8 @@ THEMES = {'深海蓝': 'superhero', '极夜黑': 'darkly', '明亮蓝': 'cosmo',
 MODES = {'自动修复（推荐）': 'auto', '仅无损封装': 'remux', '强制转换 H.264': 'encode'}
 SPEEDS = {'均衡（推荐）': 'balanced', '速度优先': 'fast', '画质优先': 'quality'}
 CHECKS = {'快速检查': False, '完整检查': True}
-OPERATIONS = {'repair': '一键修复', 'resize': '降低分辨率', 'split': '视频等分', 'join': '视频拼接'}
+OPERATIONS = {'repair': '一键修复', 'resize': '降低分辨率', 'split': '视频等分', 'join': '视频拼接',
+              'audio': '视频转音频'}
 
 
 def config_file():
@@ -294,14 +296,16 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     divider_dragging = False
     right_panel = ttk.Frame(body)
     right_panel.grid(row=0, column=2, sticky='nsew')
+    resource_bar = ttk.Frame(right_panel)
+    resource_bar.grid(row=0, column=0, columnspan=2, sticky='ew', padx=8, pady=(0, 8))
     settings_title = ttk.Label(right_panel, font=('Microsoft YaHei UI', 15, 'bold'))
-    settings_title.grid(row=0, column=0, sticky='w', padx=8, pady=(0, 6))
+    settings_title.grid(row=1, column=0, sticky='w', padx=8, pady=(0, 6))
     right_panel.columnconfigure(0, weight=1)
-    right_panel.rowconfigure(1, weight=1)
+    right_panel.rowconfigure(2, weight=1)
     settings_canvas = tk.Canvas(right_panel, width=352, height=150, bd=0, highlightthickness=0, yscrollincrement=1)
-    settings_canvas.grid(row=1, column=0, sticky='nsew')
+    settings_canvas.grid(row=2, column=0, sticky='nsew')
     settings_scroll = ttk.Scrollbar(right_panel, orient='vertical', command=settings_canvas.yview)
-    settings_scroll.grid(row=1, column=1, sticky='ns')
+    settings_scroll.grid(row=2, column=1, sticky='ns')
     settings_canvas.configure(yscrollcommand=settings_scroll.set)
     right = ttk.Frame(settings_canvas, padding=(8, 2, 8, 6))
     settings_window = settings_canvas.create_window((0, 0), window=right, anchor='nw')
@@ -375,6 +379,10 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         '视频拼接\n先添加开头视频，再拖入其余视频。确认列表顺序后点击“开始拼接”。'
         '相容的视频无损合并，规格不同时自动统一格式。拼接后的 MP4 保存到首段所在文件夹。'
         '片段格式有误时，可按提示将它添加到“一键修复”。切换页面会保留拼接列表。\n\n'
+        '视频转音频\n添加一个或多个视频，点击“开始转换”生成同名 MP3，保存到各自原视频所在文件夹。'
+        '默认保留原视频。勾选“替换原视频”后，音频验证并保存成功才会回收原视频。\n\n'
+        '资源限制\n各功能页共用一套设置。可选“不限”、80%、50%、30%，也可手动调整 CPU、内存和 GPU。'
+        '队列中的每个文件开始处理时会读取最新设置。\n\n'
         '怎么更快\n推荐“自动修复 + 均衡 + 快速检查”。H.264 兼容文件直接封装，画质无损；'
         '需要转码时实测 NVIDIA / Intel / AMD 硬件编码器，自动选择可用 GPU，否则使用 CPU。速度优先可进一步减少编码计算，但压缩效率和细节可能变化。'
         '分辨率与帧率不会为提速而降低。\n\n'
@@ -414,6 +422,15 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         configured_limits = {}
     limits = core.ResourceLimits(*(value if type(value) is int and 0 <= value <= 100 else 0
                                    for value in (configured_limits.get(key) for key in ('cpu', 'memory', 'gpu'))))
+    limit_presets = {'不限': core.ResourceLimits(),
+                     **{f'{percent}%': core.ResourceLimits(percent, percent, percent) for percent in (80, 50, 30)}}
+
+    def limit_mode():
+        return next((name for name, preset in limit_presets.items() if preset == limits), '手动')
+
+    def limit_summary():
+        mode = limit_mode()
+        return limits.describe() if mode == '手动' else mode
     regular_settings = [False, False, next(iter(MODES))]
     def smart_defaults():
         if smart_scan.get():
@@ -480,49 +497,70 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     def edit_resource_limits():
         if not dialog_available():
             return
-        dialog = create_dialog('资源限制')
+        dialog = create_dialog('全局资源限制')
         dialog.resizable(False, False)
         body = ttk.Frame(dialog, padding=16)
         body.pack(fill='both', expand=True)
+        ttk.Label(body, text='性能档位').grid(row=0, column=0, sticky='w', pady=(0, 8))
+        mode = tk.StringVar(value=limit_mode())
+        preset_box = ttk.Combobox(body, textvariable=mode, values=(*limit_presets, '手动'), width=9,
+                                  state='readonly')
+        preset_box.grid(row=0, column=1, sticky='e', pady=(0, 8))
         choices = ('不限', *(str(n) for n in range(1, 101)))
         entries = []
-        for row, (label, value) in enumerate(zip(('CPU 上限（%）', '内存上限（%）', 'GPU 平均占用目标（%）'), limits)):
+        for row, label in enumerate(('CPU 上限（%）', '内存上限（%）', 'GPU 平均占用目标（%）'), 1):
             ttk.Label(body, text=label).grid(row=row, column=0, sticky='w', pady=4, padx=(0, 14))
             entry = ttk.Spinbox(body, values=choices, width=8)
-            entry.set(str(value) if value else '不限')
             entry.grid(row=row, column=1, sticky='e', pady=4)
             entries.append(entry)
-        ttk.Label(body, text='CPU 和内存限制视频处理进程。内存百分比按电脑总内存换算。'
-                             '\nGPU 通过间歇限速降低平均占用，瞬时读数可能更高。'
-                             '\n设置用于新提交或重试的任务。',
-                  justify='left', wraplength=430).grid(row=3, columnspan=2, sticky='w', pady=(10, 12))
+
+        def show_preset(event=None):
+            preset = limit_presets.get(mode.get())
+            for entry, value in zip(entries, preset if preset is not None else limits):
+                entry.state(['!disabled'])
+                if preset is not None or event is None:
+                    entry.set(str(value) if value else '不限')
+                if preset is not None:
+                    entry.state(['disabled'])
+
+        preset_box.bind('<<ComboboxSelected>>', show_preset)
+        show_preset()
+        ttk.Label(body, text='所有功能页共用设置，每个文件开始处理时应用。'
+                             '\n内存上限按电脑总内存换算。GPU 档位控制硬件转码的平均占用，瞬时读数可能更高。',
+                  justify='left', wraplength=430).grid(row=4, columnspan=2, sticky='w', pady=(10, 12))
         buttons = ttk.Frame(body)
-        buttons.grid(row=4, columnspan=2, sticky='ew')
+        buttons.grid(row=5, columnspan=2, sticky='ew')
 
         def apply():
             nonlocal limits
-            values = [entry.get().strip().removesuffix('%').strip() for entry in entries]
-            try:
-                selected = [0 if value == '不限' else int(value) for value in values]
-                if any(not 0 <= value <= 100 for value in selected):
-                    raise ValueError()
-            except ValueError:
-                native_dialog(messagebox.showerror, '资源限制', '请输入 1–100 之间的整数，或选“不限”。', parent=dialog)
-                return
-            limits = core.ResourceLimits(*selected)
-            limit_label.configure(text=limits.describe() or '资源不限')
+            selected = limit_presets.get(mode.get())
+            if selected is None:
+                values = [entry.get().strip().removesuffix('%').strip() for entry in entries]
+                try:
+                    selected = core.ResourceLimits(*(0 if value == '不限' else int(value) for value in values))
+                    if any(not 0 <= value <= 100 for value in selected):
+                        raise ValueError()
+                except ValueError:
+                    native_dialog(messagebox.showerror, '资源限制', '请输入 0–100 之间的整数，0 表示不限。', parent=dialog)
+                    return
+            with job_lock:
+                limits = selected
+            join_preview.engine.resource_limits = limits
+            limit_label.configure(text=limit_summary())
+            update_batch_estimate()
             save_config()
             dialog.destroy()
 
         ttk.Button(buttons, text='保存', command=apply, bootstyle='primary').pack(side='right')
         ttk.Button(buttons, text='取消', command=dialog.destroy).pack(side='right', padx=8)
         dialog.bind('<Escape>', lambda event: dialog.destroy())
-        present_dialog(dialog, entries[0])
+        present_dialog(dialog, preset_box)
 
-    ttk.Button(dest_buttons, text='资源限制', command=edit_resource_limits,
-               bootstyle='info-outline')
-    limit_label = ttk.Label(repair_settings, text=limits.describe() or '资源不限', bootstyle='info', wraplength=318)
-    limit_label.pack(anchor='w')
+    resource_button = ttk.Button(resource_bar, text='资源限制', command=edit_resource_limits,
+                                 bootstyle='info-outline')
+    resource_button.pack(side='left', padx=(0, 8))
+    limit_label = ttk.Label(resource_bar, text=limit_summary(), font=small_font, bootstyle='info', wraplength=180)
+    limit_label.pack(side='left', fill='x', expand=True)
     actions = ttk.Frame(left)
     actions.grid(row=1, column=0, sticky='ew', pady=(12, 0))
     secondary_actions = ttk.Frame(left)
@@ -530,7 +568,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     footer = ttk.Frame(page)
     footer.grid(row=1, column=0, sticky='ew', pady=(16, 0))
     idle_status = {'repair': '添加视频后开始修复', 'resize': '添加视频后选择目标分辨率',
-                   'split': '添加视频后选择等分份数', 'join': '添加首段视频，再拖入其余片段'}
+                   'split': '添加视频后选择等分份数', 'join': '添加首段视频，再拖入其余片段',
+                   'audio': '添加视频后开始转换'}
     activity = {feature: {'status': status, 'estimate': '', 'percent': 0, 'output': None, 'logs': deque(maxlen=200)}
                 for feature, status in idle_status.items()}
     state = tk.StringVar(value=idle_status['repair'])
@@ -624,7 +663,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     paint_text_widgets()
     def show_mode(check_all=None):
         mode = '完整检查（较慢）' if (CHECKS[check_var.get()] if check_all is None else check_all) else '快速检查'
-        if active_page in ('split', 'join'):
+        if active_page in ('split', 'join', 'audio'):
             mode = OPERATIONS[active_page]
         badge = 'v'+core.VERSION+' · '+mode+' · 本机离线处理'
         if badge != mode_badge.get():
@@ -646,6 +685,13 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
 
     def job_sources(row, options):
         return {path.casefold() for path in options.get('join_sources') or (row['source'],)}
+
+    def job_profile(feature, options, resource_limits):
+        if feature in ('join', 'audio'):
+            return (feature, resource_limits)
+        keys = ('mode', 'speed', 'smart_scan', 'use_gpu', 'full_check', 'replace_source',
+                'fast_replace', 'resolution', 'split_count')
+        return (*[options[key] for key in keys], resource_limits)
 
     def submit(only=None, overrides=None):
         if only is None:
@@ -673,7 +719,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                    'use_gpu': use_gpu.get(), 'batch_log': None, 'resolution': None,
                    'split_count': None, 'split_recycle': False, 'join_sources': None}
         options.update(overrides or {})
-        options['resource_limits'] = limits
+        if feature == 'audio':
+            options.update(smart_scan=False, replace_source=False, destination=None, audio_recycle=audio_recycle.get())
         if options['smart_scan']:
             try:
                 batch_log = core.create_processing_log('批量修复', f'批量智能筛选 · {len(waiting)} 个文件')
@@ -681,16 +728,11 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                 update_activity(feature, status='无法创建批量日志：'+str(exc))
                 return False
             options['batch_log'] = str(batch_log)
-        profile = tuple(options[key] for key in ('mode', 'speed', 'smart_scan', 'use_gpu',
-                                                'full_check', 'replace_source', 'fast_replace', 'resolution',
-                                                'resource_limits', 'split_count'))
-        if feature == 'join':
-            profile = ('join', limits)
         with job_lock:
             for iid, row in waiting:
                 failures.pop(iid, None)
                 active_run[iid] = (auto_close.get() and feature == 'repair', None)
-                row.update(profile=profile, options=options, prediction=None, remaining=None, eta='分析后显示', time='—')
+                row.update(options=options, prediction=None, remaining=None, eta='分析后显示', time='—')
                 row_update(iid, '排队中')
                 row['result'] = None
                 pending.put((iid, row['source'], feature, options))
@@ -816,6 +858,20 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         label.pack(fill='x', pady=pady)
         form_labels.append(label)
         return label
+
+    audio_panel = panels['audio']
+    audio_recycle = tk.BooleanVar(value=False)
+
+    def start_audio():
+        if not any(row['feature'] == 'audio' and row['status'] == '等待开始' for row in rows.values()):
+            update_activity('audio', status='请先添加要转换的视频')
+            return
+        submit()
+
+    form_label(audio_panel, text='同名 MP3 保存到原视频所在文件夹。')
+    ttk.Checkbutton(audio_panel, text='替换原视频（移入回收站）', variable=audio_recycle).pack(anchor='w')
+    form_label(audio_panel, text='音频验证并保存成功后才会回收原视频。', font=small_font, pady=(6, 10))
+    ttk.Button(audio_panel, text='开始转换', command=start_audio, bootstyle='primary').pack(anchor='w')
 
     resize_panel = panels['resize']
     resize_source = resize_pending = None
@@ -1189,6 +1245,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     preview_panel = ttk.Frame(join_panel)
     preview_panel.pack(fill='x', pady=(10, 0))
     join_preview = HoverPreview(preview_panel, root, style, core)
+    join_preview.engine.resource_limits = limits
 
     def hover_join_row(event):
         nonlocal join_hover_source
@@ -1218,6 +1275,12 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         if active_page == 'repair':
             notebook.select(task_tab)
             return bool(add_files(paths))
+        if active_page == 'audio':
+            added = add_files((path for path in paths if Path(path).is_file()), feature='audio', start=False)
+            update_activity(status='点击“开始转换”生成 MP3' if added else '没有可添加的新视频')
+            if added:
+                notebook.select(task_tab)
+            return bool(added)
         if active_page == 'join':
             start = len(join_sources)
             for item in paths:
@@ -1257,6 +1320,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     def select_files():
         if active_page == 'repair':
             paths = native_dialog(filedialog.askopenfilenames, title='添加要修复的视频', filetypes=video_filters)
+        elif active_page == 'audio':
+            paths = native_dialog(filedialog.askopenfilenames, title='添加要转为音频的视频', filetypes=video_filters)
         elif active_page == 'join' and join_sources:
             paths = native_dialog(filedialog.askopenfilenames, title='添加要接在后面的视频', filetypes=video_filters)
         else:
@@ -1439,8 +1504,9 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             return
         total = running['remaining']
         for row in waiting:
-            rate = batch_rates.get(row['profile'])
-            if rate is None and row['profile'] == running['profile'] and running['prediction'] is not None:
+            profile = job_profile(row['feature'], row['options'], limits)
+            rate = batch_rates.get(profile)
+            if rate is None and profile == running['profile'] and running['prediction'] is not None:
                 rate = running['prediction']/max(running['size'], 1)
             if rate is None:
                 batch_estimate_var.set('全部剩余 · 正在估算')
@@ -1476,6 +1542,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                         pending.task_done()
                         return
                     engine.cancelled.clear()
+                    opts = {**opts, 'resource_limits': limits}
                     for name, value in opts.items():
                         setattr(engine, name, Path(value) if name in ('destination', 'batch_log') and value else value)
                     running_feature[0] = feature
@@ -1489,6 +1556,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                     result = join_video(core, engine, opts['join_sources'])
                 elif feature == 'split':
                     result = split_video(core, engine, path, opts['split_count'], opts['split_recycle'])
+                elif feature == 'audio':
+                    result = convert_audio(core, engine, path, opts['audio_recycle'])
                 else:
                     result = engine.convert(path)
                 events.put(('done', iid, result))
@@ -1503,6 +1572,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                     suggestion = suggestion or '请检查源视频、首段所在目录的权限和磁盘空间，再重试拼接。'
                 elif feature == 'split':
                     suggestion = suggestion or '请检查原视频所在目录的权限和空间，再重试等分。'
+                elif feature == 'audio':
+                    suggestion = suggestion or '请根据错误提示检查原视频、同名文件或磁盘权限，再重试转换。'
                 elif isinstance(exc, OSError) and getattr(exc, 'winerror', None) in (5, 32, 112):
                     retry = 'destination'
                     suggestion = '检查源文件是否被占用，或选择另一个可写的输出目录重试。'
@@ -1529,6 +1600,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                 elif kind == 'start':
                     current[0], current_started[0] = iid, time.monotonic()
                     feature = rows[iid]['feature']
+                    rows[iid]['profile'] = job_profile(feature, value, value['resource_limits'])
                     row_update(iid, '处理中')
                     if feature == active_page:
                         tree.see(iid)
@@ -1563,6 +1635,15 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                         update_activity(feature, status=f'{count} 段已合并 · {method}',
                                         estimate='双击任务播放拼接视频', percent=100, output=value['output'])
                         log_ui('已保存：'+value['output'], feature)
+                        continue
+                    if feature == 'audio':
+                        row['eta'] = '已完成'
+                        row_update(iid, '完成 · MP3', value['elapsed_seconds'])
+                        update_activity(feature, status=value['warning'] or '音频转换完成',
+                                        estimate='双击任务播放 MP3', percent=100, output=value['output'])
+                        log_ui('已保存：'+value['output'], feature)
+                        if value['warning']:
+                            log_ui(value['warning'], feature)
                         continue
                     if value.get('skipped'):
                         row['eta'] = '—'
@@ -1707,7 +1788,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         active_page = feature
         panels[feature].pack(fill='x')
         settings_title.configure(text={'repair': '修复设置', 'resize': '分辨率设置',
-                                       'split': '等分设置', 'join': '拼接顺序'}[feature])
+                                       'split': '等分设置', 'join': '拼接顺序', 'audio': '音频设置'}[feature])
         for key, button in navigation.items():
             button.configure(bootstyle='primary' if key == feature else 'info-outline')
         tree.set_children('', *(iid for iid, row in rows.items() if row['feature'] == feature))
@@ -1729,7 +1810,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
 
     for feature, label in OPERATIONS.items():
         button = ttk.Button(tools, text=label, command=lambda feature=feature: switch_page(feature), padding=(9, 8))
-        button.pack(side='left', padx=(0, 5 if feature != 'join' else 0))
+        button.pack(side='left', padx=(0, 5 if feature != 'audio' else 0))
         navigation[feature] = button
     ttk.Button(actions, text='添加文件', command=select_files, bootstyle='primary-outline', padding=(7, 6))
     repair_start = ttk.Button(actions, text='开始修复', command=start_repair, bootstyle='primary', padding=(7, 6))
@@ -1863,7 +1944,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             layout_changed = True
         for label, limit in ((subtitle, header.winfo_width()), (hardware_label, width),
                              (estimate_label, width), (status_label, width),
-                             *((label, right.winfo_width()-16) for label in (dest_label, limit_label, *form_labels))):
+                             (limit_label, resource_bar.winfo_width()-resource_button.winfo_reqwidth()-8),
+                             *((label, right.winfo_width()-16) for label in (dest_label, *form_labels))):
             wraplength = max(1, limit - 4)
             if label.winfo_ismapped() and str(label.cget('wraplength')) != str(wraplength):
                 label.configure(wraplength=wraplength)
@@ -1900,7 +1982,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             layout_sizes[event.widget] = size
             schedule_layout()
 
-    for widget in (viewport, page, right, settings_canvas, header_line, body, footer, actions, join_submit_bar,
+    for widget in (viewport, page, right, resource_bar, settings_canvas, header_line, body, footer, actions, join_submit_bar,
                    *settings_bars.values(),
                    *panels.values(), *[row[0] for row in flow_rows[1:]]):
         widget.bind('<Configure>', on_layout_resize, add='+')
