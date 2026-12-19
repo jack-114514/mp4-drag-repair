@@ -20,7 +20,7 @@ import math
 from resource_limits import ProcessLimits, ResourceLimits
 
 APP_NAME = 'MP4一拖修复'
-VERSION = '1.2.19'
+VERSION = '1.2.20'
 RESOLUTIONS = {'480p': 480, '720p': 720, '1080p': 1080, '2K': 1440, '4K': 2160}
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
 LOG_DIR = (Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else ROOT)/'日志'
@@ -223,7 +223,7 @@ class Engine:
             self.log(json.dumps(data, ensure_ascii=False, indent=2))
         return data
 
-    def run_ffmpeg(self, args, duration, stage, start, span, writes_output=False):
+    def run_ffmpeg(self, args, duration, stage, start, span, writes_output=False, byte_progress=None):
         self.check_cancel()
         command = [str(self.ffmpeg), '-hide_banner', '-nostdin', '-nostats',
                    '-stats_period', '0.4', '-progress', 'pipe:1'] + [str(a) for a in args]
@@ -243,6 +243,32 @@ class Engine:
         uses_gpu = any(arg in HARDWARE_ENCODERS for arg in args)
         limits = None
         error_reader = None
+        progress_reader = None
+        progress_done = threading.Event()
+        def report_bytes():
+            total, read_bytes = byte_progress
+            previous = 0
+            changed = started
+            while not progress_done.wait(.5):
+                now = time.monotonic()
+                try:
+                    written = min(total, read_bytes())
+                except OSError:
+                    continue
+                if written > previous:
+                    previous = written
+                    changed = now
+                ratio = min(.995, previous / total)
+                elapsed = now - started
+                if now - changed >= 3:
+                    detail = f'{stage} · 等待磁盘写入（{now-changed:.0f} 秒）'
+                else:
+                    detail = f'{stage} · {previous/1024**2:.0f}/{total/1024**2:.0f} MB'
+                self.on_progress(detail, start + span * ratio)
+                if elapsed >= 2 and previous:
+                    remaining = max(1, (total-previous)*elapsed/previous + self.eta_tail)
+                    self.on_estimate({'kind': 'live', 'remaining_seconds': remaining,
+                                      'elapsed_seconds': now-self.operation_started, 'method': detail})
         def collect_errors():
             batch = []
             for error_line in p.stderr:
@@ -260,6 +286,9 @@ class Engine:
                 limits = ProcessLimits(p, self.resource_limits, uses_gpu)
             error_reader = threading.Thread(target=collect_errors, daemon=True)
             error_reader.start()
+            if byte_progress:
+                progress_reader = threading.Thread(target=report_bytes, daemon=True)
+                progress_reader.start()
             for line in p.stdout:
                 self.check_cancel()
                 key, _, val = line.strip().partition('=')
@@ -276,13 +305,14 @@ class Engine:
                             while len(samples) > 2 and elapsed_wall-samples[0][0] > 6:
                                 samples.popleft()
                             first_time, first_media = samples[0]
-                            if elapsed_wall-first_time >= 1 and elapsed_media > first_media:
+                            if not byte_progress and elapsed_wall-first_time >= 1 and elapsed_media > first_media:
                                 rate = (elapsed_media-first_media)/(elapsed_wall-first_time)
                                 remaining = (duration-elapsed_media)/rate
                                 self.on_estimate({'kind': 'live', 'remaining_seconds': max(1, remaining+self.eta_tail),
                                                   'elapsed_seconds': time.monotonic()-self.operation_started,
                                                   'method': stage})
-                        self.on_progress(detail, start+span*ratio)
+                        if not byte_progress:
+                            self.on_progress(detail, start+span*ratio)
                         if time.monotonic()-last_log >= 10:
                             self.log('进度：'+detail)
                             last_log = time.monotonic()
@@ -291,6 +321,9 @@ class Engine:
             code = p.wait()
             self.check_cancel()
         finally:
+            progress_done.set()
+            if progress_reader:
+                progress_reader.join()
             if p.poll() is None:
                 p.kill()
                 p.wait()

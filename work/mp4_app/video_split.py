@@ -64,6 +64,9 @@ def byte_balanced_cuts(engine, source, video_index, stream_indices, start, durat
                '-of', 'csv=p=0', str(source)]
     offsets, times = [], []
     total = 0
+    source_bytes = source.stat().st_size
+    scan_started = time.monotonic()
+    last_report = scan_started
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           creationflags=no_window, text=True, encoding='utf-8', errors='replace') as probe:
         engine.process = probe
@@ -84,6 +87,16 @@ def byte_balanced_cuts(engine, source, video_index, stream_indices, start, durat
                         offsets.append(total)
                         times.append(seconds)
                 total += int(size)
+                now = time.monotonic()
+                if now-last_report >= .5:
+                    fraction = min(.99, total/source_bytes)
+                    engine.on_progress(f'正在查找分段位置 · {fraction:.0%}', 3+22*fraction)
+                    if total and now-scan_started >= 2:
+                        remaining = (source_bytes-total)*(now-scan_started)/total + source_bytes/(40*1024**2)
+                        engine.on_estimate({'kind': 'live', 'remaining_seconds': max(1, remaining),
+                                            'elapsed_seconds': now-engine.operation_started,
+                                            'method': '分析关键帧及预计写入'})
+                    last_report = now
             code = probe.wait()
             engine.check_cancel()
             if limits:
@@ -139,37 +152,53 @@ def split_video(core, engine, input_path, count, replace):
     video_index = str(video['index'])
     indexes = [video_index, *(str(audio['index']) for audio in audios)]
     mapping = [option for index in indexes for option in ('-map', '0:' + index)]
-    can_copy = ('mp4' in info['format'].get('format_name', '').split(',')
-                and video.get('codec_name') == 'h264' and video.get('pix_fmt') in ('yuv420p', 'yuvj420p')
-                and all(audio.get('codec_name') == 'aac' for audio in audios))
+    can_copy = video.get('codec_name') in ('h264', 'hevc', 'av1', 'mpeg4', 'vp9')
+    if shutil.disk_usage(source.parent).free < before.st_size + 32 * 1024**2:
+        raise core.ConversionError('原视频所在磁盘空间不足。', '请释放空间后重试。')
     cuts = None
     if can_copy:
         engine.on_progress('正在按数据量查找分段位置', 4)
         cuts = byte_balanced_cuts(engine, source, video_index, set(indexes), start, duration, count, core.NO_WINDOW)
 
-    if shutil.disk_usage(source.parent).free < before.st_size + 32 * 1024**2:
-        raise core.ConversionError('原视频所在磁盘空间不足。', '请释放空间后重试。')
+    engine.on_progress('正在准备分段文件', 25)
     with tempfile.TemporaryDirectory(prefix='.mp4split-', dir=source.parent) as scratch:
         workspace = Path(scratch)
         parts_folder = workspace / 'parts'
         parts_folder.mkdir()
         pattern = str(parts_folder).replace('%', '%%') + '/part-%03d.mp4'
 
-        def make_parts(points, codecs, stage, delta):
+        def make_parts(points, codecs, stage, delta, copying=False):
             times = ','.join(f'{point:.6f}' for point in points)
+            boundaries = [0, *points, duration]
+            longest = max(b-a for a,b in zip(boundaries, boundaries[1:]))
+            video_estimate = {k: v for k, v in video.items() if k != 'nb_frames'}
+            reservation = engine.index_reservation(video_estimate, audios, longest + 2)
             args = ['-n', '-fflags', '+genpts', '-protocol_whitelist', 'file,pipe,crypto', '-i', source,
                     *mapping, '-map_metadata', '-1', '-map_chapters', '-1', *codecs,
-                    '-f', 'segment', '-segment_format', 'mp4', '-segment_format_options', 'movflags=+faststart',
+                    '-f', 'segment', '-segment_format', 'mp4', '-segment_format_options', f'moov_size={reservation}',
                     '-segment_times', times, '-segment_time_delta', f'{delta:.6f}', '-reset_timestamps', '1',
                     '-segment_start_number', '1', pattern]
-            code = engine.run_ffmpeg(args, duration, stage, 5, 80, writes_output=True)
+            progress = (before.st_size, lambda: sum(part.stat().st_size for part in parts_folder.glob('part-*.mp4'))) if copying else None
+            engine.eta_tail = count * .8
+            engine.announce_estimate(before.st_size/(40*1024**2) + engine.eta_tail, False, stage, kind='phase') if copying else None
+            code = engine.run_ffmpeg(args, duration, stage, 25, 60, writes_output=True, byte_progress=progress)
+            if code and ('moov atom not large enough' in engine.last_stderr.lower() or
+                         'reserved_moov_size' in engine.last_stderr.lower()):
+                for part in parts_folder.glob('part-*.mp4'):
+                    part.unlink()
+                args[args.index('-segment_format_options')+1] = 'movflags=+faststart'
+                code = engine.run_ffmpeg(args, duration, stage+'（索引回退）', 25, 60,
+                                         writes_output=True, byte_progress=progress)
             return sorted(parts_folder.glob('part-*.mp4')) if code == 0 else []
 
         def verify_parts(parts):
             if len(parts) != count:
                 return False
+            validation_started = time.monotonic()
             for number, part in enumerate(parts, 1):
                 engine.on_progress(f'正在验证第 {number}/{count} 份', 85 + 13 * number / count)
+                average = (time.monotonic()-validation_started)/(number-1) if number > 1 else .8
+                engine.announce_estimate((count-number+1)*average, False, '正在验证分段', kind='phase')
                 try:
                     data = engine.probe(part)
                     part_duration = float(data['format']['duration'])
@@ -183,11 +212,12 @@ def split_video(core, engine, input_path, count, replace):
                     return False
             return True
 
-        parts = make_parts(cuts, ['-c', 'copy'], '正在无损等分', .00001) if cuts else []
+        parts = make_parts(cuts, ['-c', 'copy'], '正在无损等分', .00001, copying=True) if cuts else []
         sizes = [part.stat().st_size for part in parts]
         mean = sum(sizes) / count
         balanced = len(sizes) == count and all(abs(size - mean) <= mean * .3 for size in sizes)
-        if not balanced or not verify_parts(parts):
+        lossless = verify_parts(parts)
+        if not lossless:
             for part in parts_folder.glob('part-*.mp4'):
                 part.unlink()
             group_duration = duration / count
@@ -228,7 +258,7 @@ def split_video(core, engine, input_path, count, replace):
                 break
             except FileExistsError:
                 suffix += 1
-    warning = None
+    warning = '已无损等分，受关键帧分布影响，各份大小存在差异。' if lossless and not balanced else None
     if replace:
         if engine.cancelled.is_set():
             warning = '分段已保存，原视频已保留。'

@@ -95,7 +95,7 @@ def run_test(folder):
     payload = json.loads(report.read_text(encoding='utf-8'))
     assert payload['ok'], payload['errors']
     assert recorded == [core.ResourceLimits(67, 42, 35), core.ResourceLimits(50, 50, 50)], recorded
-    assert all(source.with_suffix('.mp3').is_file() for source in sources), payload['jobs']
+    assert all(source.with_suffix('.m4a').is_file() for source in sources), payload['jobs']
 
 
 if __name__ == '__main__':

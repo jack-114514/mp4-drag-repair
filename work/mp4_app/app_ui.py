@@ -379,7 +379,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         '视频拼接\n先添加开头视频，再拖入其余视频。确认列表顺序后点击“开始拼接”。'
         '相容的视频无损合并，规格不同时自动统一格式。拼接后的 MP4 保存到首段所在文件夹。'
         '片段格式有误时，可按提示将它添加到“一键修复”。切换页面会保留拼接列表。\n\n'
-        '视频转音频\n添加一个或多个视频，点击“开始转换”生成同名 MP3，保存到各自原视频所在文件夹。'
+        '视频转音频\n添加一个或多个视频，点击“开始转换”无损提取同名音频，按原音轨编码选择格式，保存到各自原视频所在文件夹。'
         '默认保留原视频。勾选“替换原视频”后，音频验证并保存成功才会回收原视频。\n\n'
         '资源限制\n各功能页共用一套设置。可选“不限”、80%、50%、30%，也可手动调整 CPU、内存和 GPU。'
         '队列中的每个文件开始处理时会读取最新设置。\n\n'
@@ -868,7 +868,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             return
         submit()
 
-    form_label(audio_panel, text='同名 MP3 保存到原视频所在文件夹。')
+    form_label(audio_panel, text='无损提取原音轨，自动选择音频格式。\n同名音频保存到原视频所在文件夹。')
     ttk.Checkbutton(audio_panel, text='替换原视频（移入回收站）', variable=audio_recycle).pack(anchor='w')
     form_label(audio_panel, text='音频验证并保存成功后才会回收原视频。', font=small_font, pady=(6, 10))
     ttk.Button(audio_panel, text='开始转换', command=start_audio, bootstyle='primary').pack(anchor='w')
@@ -1277,7 +1277,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             return bool(add_files(paths))
         if active_page == 'audio':
             added = add_files((path for path in paths if Path(path).is_file()), feature='audio', start=False)
-            update_activity(status='点击“开始转换”生成 MP3' if added else '没有可添加的新视频')
+            update_activity(status='点击“开始转换”无损提取音频' if added else '没有可添加的新视频')
             if added:
                 notebook.select(task_tab)
             return bool(added)
@@ -1638,9 +1638,9 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                         continue
                     if feature == 'audio':
                         row['eta'] = '已完成'
-                        row_update(iid, '完成 · MP3', value['elapsed_seconds'])
+                        row_update(iid, '完成 · 无损 ' + Path(value['output']).suffix[1:].upper(), value['elapsed_seconds'])
                         update_activity(feature, status=value['warning'] or '音频转换完成',
-                                        estimate='双击任务播放 MP3', percent=100, output=value['output'])
+                                        estimate='双击任务播放音频', percent=100, output=value['output'])
                         log_ui('已保存：'+value['output'], feature)
                         if value['warning']:
                             log_ui(value['warning'], feature)

@@ -4,7 +4,13 @@ Windows 10/11 x64 离线视频工具。将视频或文件夹拖入窗口，程�
 
 ## 下载
 
-[下载 v1.2.19 Windows x64 便携版](https://github.com/jack-114514/mp4-drag-repair/releases/tag/v1.2.19)。完整解压后打开 `MP4一拖修复_v1.2.19.exe`。
+[下载 v1.2.20 Windows x64 便携版](https://github.com/jack-114514/mp4-drag-repair/releases/tag/v1.2.20)。完整解压后打开 `MP4一拖修复_v1.2.20.exe`。
+
+## v1.2.20 更新
+
+- 视频转音频直接复制原音轨的编码数据，保持原有音质、编码、声道及采样率。
+- 根据源音频编码自动选择 M4A、FLAC、MP3、Opus、WAV 等格式，文件主名保持一致。
+- 视频等分优先无损分段，并增加按文件写入量更新的进度。
 
 ## v1.2.19 更新
 
