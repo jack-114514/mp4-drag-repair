@@ -1,4 +1,4 @@
-#define AppVersion "1.3.0"
+#define AppVersion "1.4.1"
 #define SourceRoot AddBackslash(SourcePath)
 #define AppExe "MP4一拖修复_v" + AppVersion + ".exe"
 #define AppFolder "MP4一拖修复_v" + AppVersion
@@ -50,6 +50,8 @@ Source: "{#SourceRoot}video_split.py"; DestDir: "{app}\源码"; Flags: ignorever
 Source: "{#SourceRoot}video_join.py"; DestDir: "{app}\源码"; Flags: ignoreversion
 Source: "{#SourceRoot}video_preview.py"; DestDir: "{app}\源码"; Flags: ignoreversion
 Source: "{#SourceRoot}video_audio.py"; DestDir: "{app}\源码"; Flags: ignoreversion
+Source: "{#SourceRoot}frame_picker.py"; DestDir: "{app}\源码"; Flags: ignoreversion
+Source: "{#SourceRoot}video_cover.py"; DestDir: "{app}\源码"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\MP4一拖修复"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"

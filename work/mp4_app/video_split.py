@@ -122,7 +122,9 @@ def byte_balanced_cuts(engine, source, video_index, stream_indices, start, durat
     return cuts
 
 
-def split_video(core, engine, input_path, count, replace):
+def split_video(core, engine, input_path, count, replace, cover_frame=None, auto_cover=False):
+    from video_cover import apply_video_cover
+
     if type(count) is not int or not 2 <= count <= MAX_PARTS:
         raise core.ConversionError(f'请选择 2–{MAX_PARTS} 份。')
     source = Path(input_path).resolve()
@@ -238,6 +240,9 @@ def split_video(core, engine, input_path, count, replace):
             if not verify_parts(parts):
                 raise core.ConversionError('生成的分段未通过播放验证。', '请尝试减少等分份数或检查源视频。')
 
+        has_cover = False
+        for part in parts:
+            has_cover = apply_video_cover(engine, part, cover_frame, auto_cover)
         engine.check_cancel()
         current = source.stat()
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
@@ -270,5 +275,5 @@ def split_video(core, engine, input_path, count, replace):
     engine.log(f'已保存 {count} 份可独立播放的 MP4：{target}')
     if warning:
         engine.log(warning)
-    return {'ok': True, 'source': str(source), 'output_dir': str(target), 'parts': parts_info,
+    return {'ok': True, 'source': str(source), 'output_dir': str(target), 'parts': parts_info, 'has_cover': has_cover,
             'warning': warning, 'elapsed_seconds': round(time.monotonic() - started, 2)}

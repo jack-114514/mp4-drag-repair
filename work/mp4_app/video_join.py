@@ -59,7 +59,9 @@ def write_playlist(playlist, paths):
     playlist.write_text('ffconcat version 1.0\n' + ''.join(entries), encoding='utf-8')
 
 
-def join_video(core, engine, input_paths):
+def join_video(core, engine, input_paths, cover_frame=None, auto_cover=False):
+    from video_cover import apply_video_cover
+
     sources = [Path(path).resolve() for path in input_paths]
     if len(sources) < 2:
         raise core.ConversionError('请添加至少两个视频。')
@@ -172,6 +174,7 @@ def join_video(core, engine, input_paths):
             if not assemble(normalized, prepared_duration, '正在合并各段', 84):
                 raise core.ConversionError('拼接结果未通过检查，请查看处理日志。')
 
+        has_cover = apply_video_cover(engine, output, cover_frame, auto_cover)
         engine.check_cancel()
         if any(fingerprint(path, number) != original
                for number, (path, original) in enumerate(zip(sources, before), 1)):
@@ -192,4 +195,5 @@ def join_video(core, engine, input_paths):
     method = '无损拼接' if copied else '统一格式后拼接'
     engine.log(f'{method}完成 · {len(sources)} 段：{target}')
     return {'ok': True, 'source': str(first), 'output': str(target), 'join_count': len(sources),
-            'method': method, 'bytes': target.stat().st_size, 'elapsed_seconds': round(time.monotonic() - started, 2)}
+            'method': method, 'has_cover': has_cover, 'bytes': target.stat().st_size,
+            'elapsed_seconds': round(time.monotonic() - started, 2)}

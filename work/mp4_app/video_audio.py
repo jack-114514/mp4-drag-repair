@@ -1,11 +1,89 @@
 """Extract a video's default audio track without re-encoding."""
 import math
+import base64
+import io
+import shutil
 import os
 from pathlib import Path
 import tempfile
 import time
 
 from video_split import recycle_file
+from video_cover import cover_jpeg
+
+
+COVER_TYPES = ('.m4a', '.mp3', '.wav', '.flac', '.opus', '.ogg')
+
+
+def set_cover(engine, audio, image):
+    from mutagen import File
+    from mutagen.flac import Picture
+    from mutagen.id3 import APIC
+    from mutagen.mp4 import MP4Cover
+
+    suffix = audio.suffix.lower()
+    if suffix not in COVER_TYPES:
+        raise ValueError(f'暂不支持为 {suffix} 文件嵌入封面。')
+    before = audio.stat()
+    data = None
+    if image is not None:
+        data, dimensions = cover_jpeg(image)
+
+    with tempfile.TemporaryDirectory(prefix='.cover-', dir=audio.parent) as folder:
+        temp = Path(folder) / audio.name
+        shutil.copyfile(audio, temp)
+        engine.check_cancel()
+        media = File(temp)
+        if media is None:
+            raise ValueError('无法读取音频标签。')
+        if media.tags is None:
+            media.add_tags()
+        if data is None:
+            if suffix == '.m4a':
+                media.tags.pop('covr', None)
+            elif suffix in ('.mp3', '.wav'):
+                media.tags.delall('APIC')
+            elif suffix == '.flac':
+                media.clear_pictures()
+            else:
+                media.tags.pop('metadata_block_picture', None)
+        elif suffix == '.m4a':
+            media['covr'] = [MP4Cover(data, imageformat=MP4Cover.FORMAT_JPEG)]
+        elif suffix in ('.mp3', '.wav'):
+            media.tags.delall('APIC')
+            media.tags.add(APIC(mime='image/jpeg', type=3, data=data))
+        else:
+            cover = Picture()
+            cover.type = 3
+            cover.mime = 'image/jpeg'
+            cover.width, cover.height = dimensions
+            cover.depth = 24
+            cover.data = data
+            if suffix == '.flac':
+                media.clear_pictures()
+                media.add_picture(cover)
+            else:
+                media['metadata_block_picture'] = [base64.b64encode(cover.write()).decode('ascii')]
+        media.save()
+        saved = File(temp)
+        if suffix == '.m4a':
+            stored = saved.get('covr', [None])[0]
+        elif suffix in ('.mp3', '.wav'):
+            pictures = saved.tags.getall('APIC') if saved.tags else []
+            stored = pictures[0].data if pictures else None
+        elif suffix == '.flac':
+            stored = saved.pictures[0].data if saved.pictures else None
+        else:
+            pictures = saved.get('metadata_block_picture')
+            stored = Picture(base64.b64decode(pictures[0])).data if pictures else None
+        if stored != data or not any(s['codec_type'] == 'audio' for s in engine.probe(temp)['streams']):
+            raise ValueError('封面或音轨验证失败。')
+        current = audio.stat()
+        if not os.path.samestat(before, current) or (before.st_size, before.st_mtime_ns) != (
+                current.st_size, current.st_mtime_ns):
+            raise ValueError('音频文件已更改，请重新选择。')
+        engine.check_cancel()
+        temp.replace(audio)
 
 
 EXTENSIONS = {
@@ -16,7 +94,7 @@ EXTENSIONS = {
 }
 
 
-def convert_audio(core, engine, input_path, replace=False):
+def convert_audio(core, engine, input_path, replace=False, cover_frame=None):
     source = Path(input_path).resolve()
     started = engine.operation_started = time.monotonic()
     engine.phase_times = []
@@ -69,6 +147,9 @@ def convert_audio(core, engine, input_path, replace=False):
                 '-map', '0:a:0', '-f', 'null', '-']
         if engine.run_ffmpeg(args, duration, '正在验证音频', 80, 18):
             raise core.ConversionError('生成的音频未通过播放验证。')
+        if cover_frame:
+            engine.on_progress('正在嵌入视频封面', 99)
+            set_cover(engine, temp, io.BytesIO(cover_frame))
         if not source_unchanged():
             raise core.ConversionError('原视频在转换期间发生变化，请重新添加。')
         engine.check_cancel()
@@ -89,4 +170,4 @@ def convert_audio(core, engine, input_path, replace=False):
     engine.log(f'已保存纯音频：{target}')
     if warning:
         engine.log(warning)
-    return {'output': str(target), 'warning': warning, 'elapsed_seconds': round(time.monotonic() - started, 2)}
+    return {'output': str(target), 'has_cover': bool(cover_frame), 'warning': warning, 'elapsed_seconds': round(time.monotonic() - started, 2)}

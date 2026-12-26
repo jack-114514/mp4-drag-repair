@@ -20,9 +20,12 @@ import math
 from resource_limits import ProcessLimits, ResourceLimits
 
 APP_NAME = 'MP4一拖修复'
-VERSION = '1.3.0'
+VERSION = '1.4.1'
 RESOLUTIONS = {'480p': 480, '720p': 720, '1080p': 1080, '2K': 1440, '4K': 2160}
 ROOT = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
+TOOLS_DIR = ROOT/'tools'
+if not getattr(sys, 'frozen', False) and not TOOLS_DIR.is_dir():
+    TOOLS_DIR = ROOT.parent/'tools'
 LOG_DIR = (Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else ROOT)/'日志'
 NO_WINDOW = 0x08000000 if os.name == 'nt' else 0
 HARDWARE_ENCODERS = {'h264_nvenc', 'h264_amf', 'h264_qsv'}
@@ -119,10 +122,10 @@ def mp4_boxes(path, require_faststart=True):
     return boxes
 
 class Engine:
-    def __init__(self, on_progress=None, full_check=False, mode='auto', speed='balanced', destination=None,
+    def __init__(self, on_progress=None, full_check=False, mode='remux', speed='balanced', destination=None,
                  resolution=None, resource_limits=ResourceLimits()):
-        self.ffmpeg = ROOT/'tools'/'ffmpeg.exe'
-        self.ffprobe = ROOT/'tools'/'ffprobe.exe'
+        self.ffmpeg = TOOLS_DIR/'ffmpeg.exe'
+        self.ffprobe = TOOLS_DIR/'ffprobe.exe'
         self.on_progress = on_progress or (lambda stage, value: None)
         self.cancelled = threading.Event()
         self.process = None
@@ -379,6 +382,8 @@ class Engine:
 
     @staticmethod
     def _clock(seconds):
+        if 0 < seconds < 1:
+            return f'{seconds:.1f} 秒'
         value = max(0, int(seconds))
         return f'{value//3600:02d}:{value//60%60:02d}:{value%60:02d}'
 
@@ -404,8 +409,8 @@ class Engine:
         start = 5 if checking_source else 68
         base = ['-v', 'error', '-xerror']
         decoder = ['-protocol_whitelist', 'file,pipe,crypto', '-err_detect', 'explode']
+        timestamps = ['-fps_mode', 'passthrough', '-enc_time_base:v', video['time_base']] if preserve_timestamps else []
         if full or duration <= 2:
-            timestamps = ['-fps_mode', 'passthrough', '-enc_time_base:v', video['time_base']] if preserve_timestamps else []
             args = base+decoder+['-threads', '4', '-i', path, '-map', '0:'+str(video['index']),
                                  '-map', '0:a?']+timestamps+['-f', 'null', '-']
             code = self.run_ffmpeg(args, duration, stage, start, 98-start)
@@ -415,7 +420,7 @@ class Engine:
             for i, position in enumerate(positions):
                 inputs += decoder+['-threads', '2', '-ss', str(position), '-i', path]
                 length = max(.05, min(1.0, duration-position))
-                outputs += ['-map', f"{i}:{video['index']}", '-map', f'{i}:a?', '-t', str(length), '-f', 'null', '-']
+                outputs += ['-map', f"{i}:{video['index']}", '-map', f'{i}:a?']+timestamps+['-t', str(length), '-f', 'null', '-']
             # The parallel seeks share one process. Its timestamps do not represent total work.
             code = self.run_ffmpeg(base+inputs+outputs, 0, stage, start, 98-start)
         if code != 0:
@@ -444,15 +449,17 @@ class Engine:
         fmt = info.get('format', {})
         brand = fmt.get('tags', {}).get('major_brand', '').strip().lower()
         if (source.suffix.lower() != '.mp4' or 'mp4' not in fmt.get('format_name', '').split(',')
-                or brand in ('qt', 'm4a') or brand.startswith(('3gp', '3g2'))
-                or video.get('codec_tag_string') != 'avc1' or video.get('codec_name') != 'h264'
-                or video.get('pix_fmt') not in ('yuv420p', 'yuvj420p')
-                or any(audio.get('codec_name') != 'aac' for audio in audios)):
+                or brand in ('qt', 'm4a') or brand.startswith(('3gp', '3g2'))):
+            return False
+        if self.mode != 'remux' and (video.get('codec_tag_string') != 'avc1' or video.get('codec_name') != 'h264'
+                                    or video.get('pix_fmt') not in ('yuv420p', 'yuvj420p')
+                                    or any(audio.get('codec_name') != 'aac' for audio in audios)):
             return False
         try:
             mp4_boxes(source, require_faststart=False)
             self.on_progress('检查原 MP4 是否需要修复', 2)
-            self.validate_decode(source, duration, video, timing, checking_source=True)
+            self.validate_decode(source, duration, video, timing, checking_source=True,
+                                 preserve_timestamps=self.mode == 'remux')
         except ConversionError as exc:
             self.log('源文件需要修复：'+str(exc))
             return False
@@ -492,7 +499,7 @@ class Engine:
                 raise ConversionError('标准 MP4 已保存至 '+str(target)+'，原文件未能移除：'+str(exc)) from exc
         return target
 
-    def convert(self, input_path):
+    def convert(self, input_path, cover_frame=None, auto_cover=False):
         operation_started = time.monotonic()
         self.operation_started = operation_started
         self.phase_times = []
@@ -507,7 +514,7 @@ class Engine:
         if not source.is_file():
             raise ConversionError('找不到源视频。', '确认文件仍在原位置，或重新添加已移动的文件。')
         if not self.ffmpeg.is_file() or not self.ffprobe.is_file():
-            raise ConversionError('程序组件不完整，请重新下载 EXE。')
+            raise ConversionError('程序组件不完整，请使用包含 _internal 的完整程序文件夹。')
         if self.mode not in ('auto', 'remux', 'encode') or self.speed not in ('quality', 'balanced', 'fast'):
             raise ConversionError('处理设置无效。')
         replace_source = self.replace_source and self.resolution is None
@@ -517,7 +524,7 @@ class Engine:
         token = uuid.uuid4().hex
         temp = folder/('.mp4fix-'+token+'.tmp')
         before = source.stat()
-        self.log(APP_NAME+' '+VERSION+'\n'+datetime.datetime.now().isoformat())
+        self.log(datetime.datetime.now().isoformat())
         self.log('FFmpeg 9.0.1 (GPLv3)：https://ffmpeg.org/ ；构建与源码说明：https://www.gyan.dev/ffmpeg/builds/ ；许可证随 EXE 内置。')
         self.log('原文件：'+str(source))
         if any(self.resource_limits):
@@ -554,19 +561,19 @@ class Engine:
                              for edge in (display_width, display_height))
         from hardware_info import hardware_info, TimingHistory
         timing = TimingHistory()
-        if self.smart_scan and not resized and self.standard_input(source, info, video, audios, duration, timing):
+        if (self.smart_scan and not resized and not cover_frame and not auto_cover
+                and self.standard_input(source, info, video, audios, duration, timing)):
             self.log('已跳过：原文件通过 MP4 兼容性及解码检查。')
             return {'ok': True, 'skipped': True, 'source': str(source), 'output': str(source),
+                    'has_cover': any(s.get('disposition', {}).get('attached_pic') for s in streams),
                     'log': str(self.log_path) if self.log_path else None,
                     'elapsed_seconds': round(time.monotonic()-operation_started, 3),
                     'phase_times': list(self.phase_times)}
         self.output_directory = folder
         self.phase_times.clear()
         compatible = video.get('codec_name') == 'h264' and video.get('pix_fmt') in ('yuv420p', 'yuvj420p')
-        if self.mode == 'remux' and not compatible and not resized:
-            raise ConversionError('源视频无法直接封装成兼容的 H.264 MP4。',
-                                  '切换到“自动修复”，允许重新编码。', 'auto')
-        copy_video = compatible and self.mode != 'encode' and not resized
+        lossless = self.mode == 'remux' and not resized
+        copy_video = not resized and (lossless or (compatible and self.mode == 'auto'))
         reservation = self.index_reservation(video, audios, duration)
         self.log('处理模式：'+self.mode+'；速度：'+self.speed+'；索引预留：'+str(reservation)+' 字节（避免完成后搬移整片）')
         free = shutil.disk_usage(self.output_directory).free
@@ -581,9 +588,9 @@ class Engine:
         is_mpegts = info.get('format', {}).get('format_name') == 'mpegts'
         audio_options = []
         for i, audio in enumerate(audios):
-            if audio.get('codec_name') == 'aac':
+            if lossless or audio.get('codec_name') == 'aac':
                 audio_options += ['-c:a:'+str(i), 'copy']
-                if is_mpegts:
+                if is_mpegts and audio.get('codec_name') == 'aac':
                     audio_options += ['-bsf:a:'+str(i), 'aac_adtstoasc']
             else:
                 bitrate = '384k' if int(audio.get('channels', 2)) > 2 else '192k'
@@ -607,12 +614,12 @@ class Engine:
         recovered_ts = False
         repaired_timestamps = False
         fps = self._fps(video)
-        transcode_audio = any(audio.get('codec_name') != 'aac' for audio in audios)
+        transcode_audio = not lossless and any(audio.get('codec_name') != 'aac' for audio in audios)
         resize_pipeline = None
 
         def estimate_conversion():
             full = self.full_output_check() or recovered_ts or repaired_timestamps
-            output_video = {**video, 'codec_name': 'h264'}
+            output_video = {**video, 'codec_name': video.get('codec_name') if self.encoder_choice['backend'] == 'copy' else 'h264'}
             if expected:
                 output_video.update(width=expected[0], height=expected[1])
             validation = timing.validation(output_video, duration, fps, full)
@@ -652,12 +659,14 @@ class Engine:
             with temp.open('xb'):
                 pass
             if copy_video:
-                args = input_args+['-i', source]+maps+['-c:v', 'copy', '-tag:v', 'avc1']+audio_options
+                video_tag = ['-tag:v', 'avc1'] if video.get('codec_name') == 'h264' else []
+                args = input_args+['-i', source]+maps+['-c:v', 'copy']+video_tag+audio_options
                 code = mux_attempt(args, '无损封装为标准 MP4')
                 if code == 0:
-                    method = '无损封装' if all(a.get('codec_name') == 'aac' for a in audios) else '视频无损封装，音频转换为 AAC'
-                elif self.mode == 'remux':
-                    raise ConversionError('无损封装失败。', '切换到“自动修复”，允许重新编码。', 'auto')
+                    method = '视频无损封装，音频转换为 AAC' if transcode_audio else '音视频无损封装'
+                elif lossless:
+                    raise ConversionError('无法无损封装为 MP4，原文件已保留。',
+                                          '如接受画质或音质损失，可选择“自动修复（允许转码）”重试。', 'auto')
             if not method:
                 encoded = False
                 options = []
@@ -755,11 +764,19 @@ class Engine:
             out_streams = output.get('streams', [])
             ov = [s for s in out_streams if s.get('codec_type') == 'video']
             oa = [s for s in out_streams if s.get('codec_type') == 'audio']
-            if len(ov) != 1 or ov[0].get('codec_name') != 'h264' or ov[0].get('pix_fmt') not in ('yuv420p', 'yuvj420p'):
-                raise ConversionError('输出视频编码检查失败。')
-            if len(oa) != len(audios) or any(a.get('codec_name') != 'aac' for a in oa):
-                raise ConversionError('输出音频轨道检查失败。')
             actual_reencoded = '无损封装' not in method
+            expected_codec = video.get('codec_name') if not actual_reencoded else 'h264'
+            expected_pixels = (video.get('pix_fmt'),) if not actual_reencoded else ('yuv420p', 'yuvj420p')
+            if len(ov) != 1 or ov[0].get('codec_name') != expected_codec or ov[0].get('pix_fmt') not in expected_pixels:
+                raise ConversionError('输出视频编码检查失败。')
+            expected_audio = [a.get('codec_name') if lossless else 'aac' for a in audios]
+            if [a.get('codec_name') for a in oa] != expected_audio:
+                raise ConversionError('输出音频轨道检查失败。')
+            if lossless and any(
+                    original.get(key) != converted.get(key)
+                    for original, converted in zip(audios, oa)
+                    for key in ('sample_rate', 'channels')):
+                raise ConversionError('输出音频采样率或声道数发生变化，无法确认无损封装。')
             if expected is None:
                 expected = (width+(width%2 if actual_reencoded else 0), height+(height%2 if actual_reencoded else 0))
             if (ov[0].get('width'), ov[0].get('height')) != expected:
@@ -779,12 +796,14 @@ class Engine:
             try:
                 validation_mode = self.validate_decode(temp, actual, ov[0], timing,
                                                        force_full=recovered_ts or repaired_timestamps,
-                                                       preserve_timestamps=repaired_timestamps)
+                                                       preserve_timestamps=repaired_timestamps or lossless)
             except ConversionError as exc:
                 if not actual_reencoded:
-                    raise ConversionError(str(exc), '切换到“强制转换 H.264”，重建视频轨道后再验证。', 'encode') from exc
+                    raise ConversionError(str(exc), '如接受画质或音质损失，可选择“强制转换 H.264”重试。', 'encode') from exc
                 raise
             self.check_cancel()
+            from video_cover import apply_video_cover
+            has_cover = apply_video_cover(self, temp, cover_frame, auto_cover)
             output_size = temp.stat().st_size
             if resized and output_size >= before.st_size:
                 raise ConversionError('降分辨率后的文件仍未小于原文件。',
@@ -792,8 +811,9 @@ class Engine:
             target = self.publish(temp, source, before)
             success = True
             result = {'ok': True, 'source': str(source), 'output': str(target),
-                      'bytes': output_size, 'method': method,
+                      'bytes': output_size, 'method': method, 'has_cover': has_cover,
                       'reencoded_video': actual_reencoded,
+                      'reencoded_audio': transcode_audio,
                       'resolution': self.resolution,
                       'duration': actual, 'log': str(self.log_path) if self.log_path else None, 'boxes': boxes,
                       'validation_mode': validation_mode,
@@ -848,7 +868,7 @@ def main():
     parser.add_argument('--smoke-cancel-after', type=float, help=argparse.SUPPRESS)
     parser.add_argument('--full-check', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--speed', choices=['quality', 'balanced', 'fast'], default='balanced', help=argparse.SUPPRESS)
-    parser.add_argument('--mode', choices=['auto', 'remux', 'encode'], default='auto', help=argparse.SUPPRESS)
+    parser.add_argument('--mode', choices=['auto', 'remux', 'encode'], default='remux', help=argparse.SUPPRESS)
     parser.add_argument('--output-directory', help=argparse.SUPPRESS)
     parser.add_argument('--smoke-theme', help=argparse.SUPPRESS)
     parser.add_argument('--smoke-font', type=int, help=argparse.SUPPRESS)

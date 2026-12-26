@@ -2,9 +2,15 @@
 
 Windows 10/11 x64 离线视频工具。将视频或文件夹拖入窗口，程序按实际内容识别视频。能无损封装的文件优先无损封装，需要转码时输出 H.264/AAC MP4。
 
-## 下载
+## v1.4.1 更新
 
-[下载 v1.3.0 Windows x64 便携版](https://github.com/jack-114514/mp4-drag-repair/releases/tag/v1.3.0)。完整解压后打开 `MP4一拖修复_v1.3.0.exe`。
+- 视频转音频默认使用系统默认封面，转换时不会自动取首帧。可从视频手动选帧，也可选择 JPG、PNG 或 WebP 图片。
+- 五个功能页统一使用“系统默认封面”文案。选择此项后，由资源管理器或播放器决定缩略图或图标的显示方式。
+- v1.4 改善窄窗口布局、任务状态和主题切换，并提供包含媒体组件的免安装目录版。
+
+## 下载与源码
+
+v1.4.1 源码位于 [work/mp4_app](work/mp4_app)，可按下文构建 Windows x64 便携版。旧版二进制见 [v1.3.0 发布页](https://github.com/jack-114514/mp4-drag-repair/releases/tag/v1.3.0)。
 
 ## v1.3.0 更新
 
@@ -61,18 +67,18 @@ Windows 10/11 x64 离线视频工具。将视频或文件夹拖入窗口，程�
 
 ## 从源码构建
 
-1. 准备 Windows x64、Python 3.11 或 3.12，以及 [Gyan.dev FFmpeg 9.0.1 Essentials](https://github.com/GyanD/codexffmpeg/releases/tag/9.0.1) 中的 `ffmpeg.exe` 和 `ffprobe.exe`。将两个 EXE 放入 `work/mp4_app/tools/`。
+1. 准备 Windows x64 和带 Tcl/Tk 的 64 位 Python 3.11。将 [Gyan.dev FFmpeg 9.0.1 Essentials](https://github.com/GyanD/codexffmpeg/releases/tag/9.0.1) 的 `ffmpeg.exe`、`ffprobe.exe`，以及 [mpv Windows 构建](https://github.com/shinchiro/mpv-winbuild-cmake/releases/tag/20261210) 的 `libmpv-2.dll` 放入 `work/mp4_app/tools/`。
 2. 在仓库根目录运行以下命令。
 
 ```powershell
-python -m pip install pyinstaller==6.22.3 tkinterdnd2==0.6.4 ttkbootstrap==1.20.3 pillow
+python -m pip install pyinstaller==6.22.3 tkinterdnd2==0.6.4 ttkbootstrap==1.20.3 pillow==12.3.0 av==16.1.0 python-mpv==1.0.8 mutagen==1.47.0
 python work/mp4_app/build_app.py --folder
 python -m PyInstaller --noconfirm --distpath outputs --workpath work/pyinstaller-build work/mp4_app/mp4_normalizer.spec
 ```
 
-生成的目录版位于 `outputs/`。安装 [Inno Setup 6](https://jrsoftware.org/isdl.php) 后可用 `ISCC work/mp4_app/installer.iss` 构建安装包。
+生成的目录版位于 `outputs/MP4一拖修复_v1.4.1/`。双击目录里的 EXE 启动，分发时请保留整个文件夹。安装 [Inno Setup 6](https://jrsoftware.org/isdl.php) 后可用 `ISCC work/mp4_app/installer.iss` 构建安装包。
 
-开发时可直接运行 `python work/mp4_app/mp4_normalizer.py`。使用 `python work/mp4_app/test_app.py` 和 `python work/mp4_app/test_smart_batch.py` 验证核心流程。测试使用合成视频。
+开发时可直接运行 `python work/mp4_app/mp4_normalizer.py`。使用 `python work/mp4_app/test_smart_batch.py` 和 `python work/mp4_app/test_video_audio.py` 验证批量修复和音频提取。测试使用合成视频。
 
 ## 许可证
 

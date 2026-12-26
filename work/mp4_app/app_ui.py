@@ -1,6 +1,7 @@
 """Themed local UI. All Tk operations stay on the main thread."""
 from collections import deque
 import datetime
+import io
 import json
 import math
 import os
@@ -9,15 +10,17 @@ import queue
 import threading
 import time
 import uuid
-from video_audio import convert_audio
+from video_audio import convert_audio, set_cover
+from video_cover import cover_jpeg, replace_video_cover
 from video_join import JoinInputError, JoinMissingError, join_video
 from video_preview import HoverPreview
 from video_split import MAX_PARTS, split_video
 
 THEMES = {'深海蓝': 'superhero', '极夜黑': 'darkly', '明亮蓝': 'cosmo', '薄荷绿': 'minty'}
-MODES = {'自动修复（推荐）': 'auto', '仅无损封装': 'remux', '强制转换 H.264': 'encode'}
+MODES = {'仅无损封装（推荐）': 'remux', '自动修复（允许转码）': 'auto', '强制转换 H.264': 'encode'}
 SPEEDS = {'均衡（推荐）': 'balanced', '速度优先': 'fast', '画质优先': 'quality'}
 CHECKS = {'快速检查': False, '完整检查': True}
+SYSTEM_COVER = '系统默认封面'
 OPERATIONS = {'repair': '一键修复', 'resize': '降低分辨率', 'split': '视频等分', 'join': '视频拼接',
               'audio': '视频转音频'}
 
@@ -36,7 +39,11 @@ def load_config():
 
 
 def size_text(n):
-    return f'{n/1024**3:.2f} GB' if n >= 1024**3 else f'{n/1024**2:.1f} MB'
+    if n >= 1024**3:
+        return f'{n/1024**3:.2f} GB'
+    if n >= 1024**2:
+        return f'{n/1024**2:.1f} MB'
+    return f'{max(1, round(n/1024))} KB' if n else '0 B'
 
 
 def split_size(n):
@@ -49,20 +56,28 @@ def split_size(n):
 def reflow(frame, widgets, gap=5, right_align=None):
     """Lay out controls at their requested size, starting a new line as needed."""
     width = frame.winfo_width()
+    if width <= 1:
+        return False
+    widgets = list(widgets)
+    visible = set(widgets)
+    for child in frame.winfo_children():
+        if child not in visible and child.winfo_manager() == 'place':
+            child.place_forget()
     x = y = height = 0
     for widget in widgets:
         item_width, item_height = widget.winfo_reqwidth(), widget.winfo_reqheight()
         if x and x + item_width > width:
             x, y, height = 0, y + height + gap, 0
         if widget is right_align and x:
-            x = width - item_width
+            x = max(x, width - item_width)
         current = widget.place_info()
         if current.get('x') != str(x) or current.get('y') != str(y):
             widget.place(x=x, y=y)
         x += item_width + gap
         height = max(height, item_height)
-    if str(frame.cget('height')) != str(y + height):
-        frame.configure(height=y + height)
+    target_h = y + height
+    if str(frame.cget('height')) != str(target_h):
+        frame.configure(height=target_h)
         return True
     return False
 
@@ -123,6 +138,12 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         dialog.withdraw()
         dialog.title(title)
         dialog.transient(root)
+        ico = core.ROOT/'app.ico'
+        if ico.exists():
+            try:
+                dialog.iconbitmap(str(ico))
+            except Exception:
+                pass
         return dialog
 
     def resume_dialog():
@@ -258,8 +279,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     app_title = ttk.Label(header_line, text='MP4 一拖修复', font=title_font)
     tools = ttk.Frame(header_line)
     appearance = ttk.Frame(header_line)
-    subtitle = ttk.Label(header, text='可将视频拖到窗口任意位置',
-                         font=small_font, bootstyle='secondary')
+    subtitle = ttk.Label(header, text='可将视频或文件夹拖到窗口任意位置 · 本地离线处理',
+                         font=small_font, style='Muted.TLabel')
     subtitle.pack(fill='x', pady=(4, 0))
     ttk.Label(appearance, text='主题', font=small_font).grid(row=0, column=0, padx=(0, 8))
     theme_box = ttk.Combobox(appearance, textvariable=theme_var, values=list(THEMES), state='readonly', width=8)
@@ -347,11 +368,11 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     notebook.add(task_tab, text='任务列表')
     notebook.add(log_tab, text='处理记录')
     notebook.add(help_tab, text='使用帮助')
-    columns = ('name', 'size', 'status', 'time', 'eta')
+    columns = ('name', 'size', 'status', 'time', 'eta', 'cover')
     tree = ttk.Treeview(task_tab, columns=columns, show='headings', selectmode='extended', height=3)
-    for col, title, width in [('name', '文件', 230), ('size', '大小', 90), ('status', '状态 / 处理方式', 210), ('time', '用时', 100), ('eta', '预计剩余', 120)]:
+    for col, title, width in [('name', '文件', 140), ('size', '大小', 103), ('status', '状态 / 处理方式', 146), ('time', '用时', 88), ('eta', '预计剩余', 112), ('cover', '封面', 130)]:
         tree.heading(col, text=title)
-        tree.column(col, width=width, minwidth=70, stretch=(col in ('name', 'status')))
+        tree.column(col, width=width, minwidth=70, stretch=False)
     task_tab.rowconfigure(0, weight=1)
     task_tab.columnconfigure(0, weight=1)
     tree.grid(row=0, column=0, sticky='nsew')
@@ -359,7 +380,150 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     yscroll.grid(row=0, column=1, sticky='ns')
     xscroll = ttk.Scrollbar(task_tab, orient='horizontal', command=tree.xview)
     xscroll.grid(row=1, column=0, sticky='ew')
-    tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+    auto_width = tk.BooleanVar(value=cfg.get('auto_width', True) is not False)
+    saved_widths = cfg.get('task_widths', {})
+    if not auto_width.get() and isinstance(saved_widths, dict):
+        for key in columns:
+            value = saved_widths.get(key)
+            if type(value) is int and 70 <= value <= 10000:
+                tree.column(key, width=value)
+    for key in columns:
+        align = 'w' if key in ('name', 'status') else 'center'
+        tree.column(key, anchor=align)
+        tree.heading(key, anchor=align)
+    grid_tools = ttk.Frame(task_tab)
+    grid_tools.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(5, 0))
+    ttk.Checkbutton(grid_tools, text='自动拉伸', variable=auto_width, bootstyle='round-toggle',
+                    command=lambda: layout_table()).pack(side='left')
+    ttk.Label(grid_tools, text='拖动分隔线调整列宽，双击适应内容',
+              font=small_font).pack(side='right')
+    dividers = []
+    rules = []
+    grid_color = '#778da3'
+
+    def paint_rows(*args):
+        if args:
+            yscroll.set(*args)
+        used = 0
+        y = 1
+        while y < tree.winfo_height():
+            iid = tree.identify_row(y+1)
+            if not iid:
+                if used:
+                    break
+                y += 1
+                continue
+            box = tree.bbox(iid)
+            if not box or box[1] + box[3] <= y:
+                break
+            y = box[1] + box[3]
+            if used == len(rules):
+                rule = tk.Frame(tree, background=grid_color)
+                rule.bind('<MouseWheel>', lambda e: tree.event_generate('<MouseWheel>', delta=e.delta))
+                rules.append(rule)
+            rules[used].configure(background=grid_color)
+            rules[used].place(x=1, y=y-1, relwidth=1, height=1)
+            used += 1
+        for rule in rules[used:]:
+            rule.place_forget()
+
+    def layout_table(event=None):
+        nonlocal grid_color
+        if drag:
+            return
+        font = named_fonts['TkDefaultFont']
+        bg, fg = (tree.winfo_rgb(c) for c in (style.colors.inputbg, style.colors.inputfg))
+        grid_color = '#' + ''.join(f'{round((a*.82+b*.18)/257):02x}' for a,b in zip(bg,fg))
+        for line in dividers:
+            line.configure(background=grid_color)
+        style.configure('Tasks.Treeview', rowheight=font.metrics('linespace')+7)
+        if auto_width.get() and tree.winfo_width() > 10:
+            visible = tree['displaycolumns']
+            samples = dict(name='视频文件名_示例', size='999.9 MB', status='状态 / 处理方式',
+                           time='00:00:00', eta='约 00:00:00', cover=SYSTEM_COVER)
+            widths = {k: max(66, font.measure(samples[k])+12) for k in visible}
+            extra = max(0, tree.winfo_width()-4-sum(widths.values()))
+            name_extra = round(extra * 0.68)
+            widths['name'] += name_extra
+            widths['status'] += extra - name_extra
+            for k,w in widths.items():
+                if tree.column(k,'width') != w:
+                    tree.column(k, width=w)
+        position_columns()
+        paint_rows()
+
+    def fit_column(event):
+        if event.widget == tree and tree.identify_region(event.x,event.y) != 'separator':
+            return play(event) if tree.identify_region(event.x,event.y) == 'cell' else 'break'
+        start_column(event)
+        if drag:
+            col = drag['column']
+            drag.clear()
+            auto_width.set(False)
+            measure = named_fonts['TkDefaultFont'].measure
+            width = max([measure(tree.heading(col,'text'))+24] +
+                        [measure(tree.set(i,col))+16 for i in tree.get_children()])
+            tree.column(col,width=max(70,min(10000,width)))
+            position_columns()
+        return 'break'
+
+    drag = {}
+
+    def drag_column(event):
+        if drag:
+            width = max(70, drag['width'] + event.x_root - drag['x'])
+            auto_width.set(False)
+            tree.column(drag['column'], width=width)
+            position_columns()
+            return 'break'
+
+    def start_column(event):
+        if event.widget == tree:
+            if tree.identify_region(event.x, event.y) != 'separator':
+                return
+            index = int(tree.identify_column(event.x)[1:]) - 1
+            if index < 0:
+                return 'break'
+            col = tree['displaycolumns'][index]
+        else:
+            col = event.widget.column_id
+        drag.update(column=col, width=tree.column(col, 'width'), x=event.x_root)
+        return 'break'
+
+    def end_column(event):
+        if drag:
+            drag.clear()
+            return 'break'
+
+    def position_columns(*args):
+        if args:
+            xscroll.set(*args)
+        visible = tree['displaycolumns']
+        total = sum(tree.column(c, 'width') for c in visible)
+        x = 1 - round(tree.xview()[0] * total)
+        for i, divider in enumerate(dividers):
+            if i >= len(visible):
+                divider.place_forget()
+                continue
+            divider.column_id = visible[i]
+            x += tree.column(visible[i], 'width')
+            divider.place(x=x-1, y=0, width=1, relheight=1)
+            divider.lift()
+
+    for column in columns:
+        line = tk.Frame(tree, background='#778da3', cursor='sb_h_double_arrow')
+        line.bind('<Enter>', lambda e: e.widget.configure(background=style.colors.info))
+        line.bind('<Leave>', lambda e: e.widget.configure(background=grid_color))
+        line.bind('<Double-1>', fit_column)
+        line.bind('<Button-1>', start_column)
+        line.bind('<B1-Motion>', drag_column)
+        line.bind('<ButtonRelease-1>', end_column)
+        dividers.append(line)
+    tree.configure(style='Tasks.Treeview', displaycolumns=columns, yscrollcommand=paint_rows, xscrollcommand=position_columns)
+    tree.bind('<Configure>', layout_table, add='+')
+    tree.bind('<Button-1>', start_column)
+    tree.bind('<B1-Motion>', drag_column)
+    tree.bind('<ButtonRelease-1>', end_column)
     log_text = tk.Text(log_tab, wrap='word', height=4, bd=0, font=named_fonts['TkTextFont'], state='disabled')
     log_text.pack(side='left', fill='both', expand=True)
     log_scroll = ttk.Scrollbar(log_tab, command=log_text.yview)
@@ -383,7 +547,9 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         '默认保留原视频。勾选“替换原视频”后，音频验证并保存成功才会回收原视频。\n\n'
         '资源限制\n各功能页共用一套设置。可选“不限”、80%、50%、30%，也可手动调整 CPU、内存和 GPU。'
         '队列中的每个文件开始处理时会读取最新设置。\n\n'
-        '怎么更快\n推荐“自动修复 + 均衡 + 快速检查”。H.264 兼容文件直接封装，画质无损；'
+        '一键修复\n默认“仅无损封装”，直接复制原始视频和全部音轨，保留画质及音质。'
+        '无法无损封装时提示原因并保留源文件。接受画质或音质损失时，可手动选择“自动修复（允许转码）”。\n\n'
+        '怎么更快\n推荐使用快速检查。'
         '需要转码时实测 NVIDIA / Intel / AMD 硬件编码器，自动选择可用 GPU，否则使用 CPU。速度优先可进一步减少编码计算，但压缩效率和细节可能变化。'
         '分辨率与帧率不会为提速而降低。\n\n'
         '检查的区别\n快速检查会验证容器、编码、时长、帧数，并解码 5 个位置；不等于全片检查。'
@@ -392,7 +558,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         '会记住这台电脑成功任务的平均速度，逐步校准估计；不会保存视频内容或文件名。'
         '首次估计较粗，文件损坏、长关键帧间隔和磁盘忙碌均可能增加时间。\n\n'
         '批量智能筛选\n可一次拖入多个文件。跳过通过兼容性和解码检查的 MP4，'
-        '其余文件尝试修复为 H.264/AAC MP4。默认快速抽查、替换源文件，每批保存一份日志。\n\n'
+        '其余文件默认无损封装为 MP4。默认快速抽查、替换源文件，每批保存一份日志。\n\n'
         '输出与日志\n修复后沿用原主名，扩展名为 .mp4。勾选“使用原文件名”时，同名结果会放到新建的“修复结果”文件夹。替换前默认完整解码。'
         '勾选“快速替换验证”且检查方式为快速检查时，只解码关键位置，适合想缩短大文件处理时间时使用。'
         '双击已完成任务播放；选择任务可查看日志或视频信息。\n\n'
@@ -405,7 +571,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         '更多通用功能可参考：\nhttps://github.com/eibols/ffmpeg_batch\nhttps://github.com/mifi/lossless-cut')
     help_text.configure(state='disabled')
 
-    mode_var = tk.StringVar(value=next((k for k, v in MODES.items() if v == cfg.get('mode')), next(iter(MODES))))
+    saved_mode = cfg.get('mode') if cfg.get('lossless_default') else 'remux'
+    mode_var = tk.StringVar(value=next((k for k, v in MODES.items() if v == saved_mode), next(iter(MODES))))
     speed_var = tk.StringVar(value=next((k for k, v in SPEEDS.items() if v == cfg.get('speed')), next(iter(SPEEDS))))
     check_var = tk.StringVar(value=list(CHECKS)[1] if initial_full_check or cfg.get('full_check_enabled', False)
                              else list(CHECKS)[0])
@@ -450,6 +617,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                                    command=smart_defaults, bootstyle='round-toggle')
     smart_toggle.grid(row=0, column=0, sticky='w', pady=3)
     option_tips.append(OptionTip(smart_toggle, '批量检查文件，跳过通过检查的 MP4，只修复需要处理的文件。开启时默认替换源文件，同名时自动编号。'))
+    option_widgets = {}
     for index, (label, var, tip_text) in enumerate([
         ('使用 GPU 加速', use_gpu, '需要转码时优先使用可用的 GPU 编码器，失败时自动改用 CPU。无损封装用不到 GPU。'),
         ('替换原文件', replace_source, '修复结果通过检查后，替换原目录中的源文件。已有同名 MP4 时自动加（1）、（2）等编号。检查失败时保留源文件。'),
@@ -461,6 +629,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         option = ttk.Checkbutton(options_grid, text=label, variable=var)
         option.grid(row=index//2, column=index%2, sticky='w', pady=3)
         option_tips.append(OptionTip(option, tip_text))
+        option_widgets[label] = option
     ttk.Button(options_grid, text='查看日志', command=lambda: open_log_directory(), bootstyle='info-outline',
                padding=(8, 3)).grid(row=3, column=1, sticky='w', pady=3)
 
@@ -481,6 +650,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     def update_dest():
         destination = '原目录（替换原文件）' if replace_source.get() else destination_var.get() or '原文件所在文件夹'
         dest_label.configure(text='输出到 '+destination)
+        if '使用原文件名' in option_widgets:
+            option_widgets['使用原文件名'].configure(state='disabled' if replace_source.get() else 'normal')
     update_dest()
     replace_source.trace_add('write', lambda *_: update_dest())
     def choose_destination():
@@ -493,6 +664,9 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     ttk.Button(dest_buttons, text='选择目录', command=choose_destination, bootstyle='primary-outline')
     ttk.Button(dest_buttons, text='恢复默认', command=lambda: (destination_var.set(''), update_dest()),
                bootstyle='info-outline')
+    repair_start = ttk.Button(repair_settings, text='开始修复', command=lambda: start_repair(),
+                              bootstyle='primary', state='disabled')
+    repair_start.pack(fill='x', pady=(12, 0))
 
     def edit_resource_limits():
         if not dialog_available():
@@ -578,7 +752,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     hardware_var = tk.StringVar(value='正在识别 CPU 和 GPU…')
     estimate_var = tk.StringVar(value='预计用时：分析视频后显示；处理时自动更新')
     batch_estimate_var = tk.StringVar()
-    hardware_label = ttk.Label(footer, textvariable=hardware_var, font=small_font, bootstyle='secondary')
+    hardware_label = ttk.Label(footer, textvariable=hardware_var, font=small_font, style='Muted.TLabel')
     hardware_label.pack(fill='x', pady=(0, 4))
     estimate_label = ttk.Label(footer, bootstyle='info', font=small_font)
     estimate_label.pack(fill='x', pady=(0, 5))
@@ -593,9 +767,9 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     progress.pack(fill='x', pady=(8, 8))
     bottom = ttk.Frame(footer)
     bottom.pack(fill='x')
-    summary_label = ttk.Label(bottom, textvariable=summary, font=small_font, bootstyle='secondary')
+    summary_label = ttk.Label(bottom, textvariable=summary, font=small_font, style='Muted.TLabel')
     mode_badge = tk.StringVar()
-    badge_label = ttk.Label(bottom, textvariable=mode_badge, font=small_font, bootstyle='secondary')
+    badge_label = ttk.Label(bottom, textvariable=mode_badge, font=small_font, style='Muted.TLabel')
 
     def show_activity():
         data = activity[active_page]
@@ -650,6 +824,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     def paint_text_widgets():
         viewport.configure(background=style.colors.bg)
         settings_canvas.configure(background=style.colors.bg)
+        is_dark = style.theme.name in ('superhero', 'darkly')
+        style.configure('Muted.TLabel', foreground='#a3b8cc' if is_dark else '#495057', background=style.colors.bg)
         for widget in (log_text, help_text):
             widget.configure(background=style.colors.inputbg, foreground=style.colors.inputfg,
                              insertbackground=style.colors.inputfg, selectbackground=style.colors.primary)
@@ -679,7 +855,13 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         name = Path(row['source']).name
         if row['feature'] == 'join':
             name += f' · {len(row["options"]["join_sources"])} 段'
-        tree.item(iid, values=(name, size_text(row['size']), row['status'], row['time'], row.get('eta', '分析后显示')))
+        feature = row['feature']
+        default_cover = SYSTEM_COVER
+        if feature != 'audio':
+            default_cover = {'video': '首帧', 'image': '已选图片' if feature in cover_images else '待选图片',
+                             'none': SYSTEM_COVER}[cover_modes[feature]]
+        cover = row.get('cover_label', default_cover)
+        tree.item(iid, values=(name, size_text(row['size']), row['status'], row['time'], row.get('eta', '分析后显示'), cover))
     active_run = {}
     batch_rates = {}
 
@@ -710,6 +892,15 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             update_activity(feature, status='该视频已在处理队列中，请完成后再试')
             return False
         waiting = available
+        cover_mode = cover_modes[feature]
+        missing_covers = [row for _, row in waiting
+                          if feature != 'audio' and cover_mode == 'image' and 'cover_frame' not in row]
+        if missing_covers:
+            data = cover_images.get(feature) or browse_picture()
+            if data is None:
+                return False
+            for row in missing_covers:
+                row.update(cover_frame=data, cover_label='已选图片')
         options = {'mode': MODES[mode_var.get()], 'speed': SPEEDS[speed_var.get()],
                    'full_check': CHECKS[check_var.get()],
                    'destination': None if replace_source.get() else destination_var.get() or None,
@@ -733,9 +924,14 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                 failures.pop(iid, None)
                 active_run[iid] = (auto_close.get() and feature == 'repair', None)
                 row.update(options=options, prediction=None, remaining=None, eta='分析后显示', time='—')
+                auto_cover = feature != 'audio' and cover_mode == 'video' and 'cover_frame' not in row
+                if 'cover_frame' not in row:
+                    row['cover_label'] = '首帧' if auto_cover else SYSTEM_COVER
                 row_update(iid, '排队中')
                 row['result'] = None
-                pending.put((iid, row['source'], feature, options))
+                job_options = dict(options, cover_frame=row.get('cover_frame'),
+                                   auto_cover=auto_cover)
+                pending.put((iid, row['source'], feature, job_options))
         return True
     extensions = {'.mp4', '.mkv', '.mov', '.m4v', '.ts', '.mts', '.m2ts', '.vss', '.ssv', '.tsv', '.css', '.avi', '.webm', '.flv', '.wmv'}
     video_filters = [('视频文件', ' '.join('*'+ext for ext in sorted(extensions))), ('所有文件', '*.*')]
@@ -787,6 +983,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         if not iids:
             update_activity(feature, status='无法添加该视频，请确认原文件仍在原位置')
             return False
+        if feature in draft_covers:
+            rows[iids[0]].update(draft_covers[feature])
         submitted = submit(iids, {'smart_scan': False, 'replace_source': False, **options})
         if not submitted:
             for iid in iids:
@@ -862,6 +1060,40 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     audio_panel = panels['audio']
     audio_recycle = tk.BooleanVar(value=False)
 
+    modes = {'video': '从视频选帧', 'image': '选择图片', 'none': SYSTEM_COVER}
+    saved_cover_modes = cfg.get('cover_modes', {})
+    if not isinstance(saved_cover_modes, dict):
+        saved_cover_modes = {}
+    cover_modes = {}
+    for feature in OPERATIONS:
+        mode = 'none' if feature == 'audio' else saved_cover_modes.get(feature, 'none')
+        cover_modes[feature] = mode if mode in modes else 'none'
+    cover_images = {}
+    draft_covers = {}
+    cover_buttons = {}
+
+    def remember_cover(feature, mode):
+        cover_modes[feature] = mode
+        for key, button in cover_buttons[feature].items():
+            button.configure(bootstyle='primary' if key == mode else 'info-outline')
+        for iid, row in rows.items():
+            if row['feature'] == feature and row['status'] in ('等待开始', '失败', '已取消'):
+                row_update(iid)
+        save_config()
+
+    def browse_picture():
+        image = native_dialog(filedialog.askopenfilename, title='选择封面图片',
+                              filetypes=[('封面图片', '*.jpg *.jpeg *.png *.webp')])
+        if image:
+            try:
+                from PIL import Image
+                data = Path(image).read_bytes()
+                with Image.open(io.BytesIO(data), formats=['JPEG', 'PNG', 'WEBP']) as picture:
+                    picture.verify()
+                return data
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                update_activity(status='无法读取封面图片 · ' + str(exc))
+
     def start_audio():
         if not any(row['feature'] == 'audio' and row['status'] == '等待开始' for row in rows.values()):
             update_activity('audio', status='请先添加要转换的视频')
@@ -871,7 +1103,111 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     form_label(audio_panel, text='无损提取原音轨，自动选择音频格式。\n同名音频保存到原视频所在文件夹。')
     ttk.Checkbutton(audio_panel, text='替换原视频（移入回收站）', variable=audio_recycle).pack(anchor='w')
     form_label(audio_panel, text='音频验证并保存成功后才会回收原视频。', font=small_font, pady=(6, 10))
-    ttk.Button(audio_panel, text='开始转换', command=start_audio, bootstyle='primary').pack(anchor='w')
+    audio_start = ttk.Button(audio_panel, text='开始转换', command=start_audio, bootstyle='primary', state='disabled')
+    audio_start.pack(fill='x')
+
+    def pick_frame(source, accept):
+        dialog = create_dialog('从视频选帧 · ' + source.name)
+        try:
+            from frame_picker import open_picker
+            open_picker(dialog, present_dialog, source, accept, core.TOOLS_DIR)
+        except (ImportError, OSError, RuntimeError) as exc:
+            dialog.destroy()
+            update_activity(status='无法打开选帧窗口 · ' + str(exc))
+
+    def choose_cover(feature, mode):
+        if inspection_running.is_set():
+            update_activity(feature, status='正在处理文件，请稍候')
+            return
+        selected = [iid for iid in tree.selection() if rows[iid]['feature'] == feature]
+        editable = ('等待开始', '失败', '已取消')
+        if not selected:
+            selected = [iid for iid, row in rows.items()
+                        if row['feature'] == feature and row['status'] == '等待开始']
+            if not selected and feature == 'audio':
+                completed = [iid for iid, row in rows.items() if row['feature'] == feature
+                             and (row.get('result') or {}).get('output')]
+                if len(completed) == 1:
+                    selected = completed
+        iid = selected[0] if len(selected) == 1 else None
+        row = rows[iid] if iid else None
+        output = (row.get('result') or {}).get('output') if row else None
+        if row and row['status'] not in editable and not output:
+            update_activity(feature, status='请选择待处理任务，或取消任务选中后为下次处理设置封面')
+            return
+        if row:
+            source = Path(output) if output and feature != 'audio' else Path(row['source'])
+        elif feature == 'join' and join_sources:
+            selection = join_order.selection()
+            source = join_sources[int(selection[0])] if selection else join_sources[0]
+        else:
+            source = {'resize': resize_source, 'split': split_source}.get(feature)
+
+        def accept(data, label):
+            if not selected and source is None and mode == 'image':
+                cover_images[feature] = data
+            remember_cover(feature, mode)
+            if output:
+                save_cover(iid, feature, Path(output), data)
+                return
+            settings = {'cover_frame': data, 'cover_label': label}
+            if selected:
+                for key in selected:
+                    if rows[key]['status'] in editable:
+                        rows[key].update(settings)
+                        row_update(key)
+            elif source is not None:
+                draft_covers[feature] = settings
+            update_activity(feature, status='封面 · ' + label)
+
+        if mode == 'video':
+            if source is not None and len(selected) <= 1:
+                if not source.is_file():
+                    path = native_dialog(filedialog.askopenfilename, title='选择用于取帧的视频',
+                                         filetypes=video_filters)
+                    if not path:
+                        return
+                    source = Path(path)
+                pick_frame(source, lambda data: accept(data, '视频帧'))
+            elif feature == 'audio':
+                update_activity(feature, status='请选择一条视频任务，再手动选帧')
+            else:
+                draft_covers.pop(feature, None)
+                remember_cover(feature, mode)
+                for key in selected:
+                    if rows[key]['status'] in editable:
+                        rows[key].pop('cover_frame', None)
+                        rows[key].pop('cover_label', None)
+                        row_update(key)
+                update_activity(feature, status='默认使用首帧，可选中单条任务手动选帧')
+        elif mode == 'image':
+            data = browse_picture()
+            if data:
+                accept(data, '已选图片')
+        else:
+            accept(None, SYSTEM_COVER)
+
+    def save_cover(iid, feature, output, data):
+        inspection_running.set()
+        inspector.cancelled.clear()
+        inspector.resource_limits = limits
+        update_activity(feature, status='正在写入封面 · ' + output.name)
+
+        def write_cover():
+            try:
+                if feature == 'audio':
+                    set_cover(inspector, output, io.BytesIO(data) if data else None)
+                else:
+                    jpeg = cover_jpeg(io.BytesIO(data))[0] if data else None
+                    replace_video_cover(inspector, output, jpeg)
+                events.put(('cover', iid, (feature, True, ('封面已保存 · ' if data else '已恢复系统默认封面 · ')
+                                           + output.name, bool(data))))
+            except Exception as exc:
+                events.put(('cover', iid, (feature, False, '封面保存失败 · ' + str(exc), False)))
+            finally:
+                inspection_running.clear()
+
+        threading.Thread(target=write_cover, daemon=True).start()
 
     resize_panel = panels['resize']
     resize_source = resize_pending = None
@@ -922,6 +1258,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
 
     def set_resize_source(path):
         nonlocal resize_source, resize_pending
+        if path != resize_source:
+            draft_covers.pop('resize', None)
         resize_source = resize_pending = path
         resize_choices.clear()
         resize_filename.set(path.name+' · 正在读取分辨率…')
@@ -971,6 +1309,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         nonlocal split_source, split_source_size
         size = path.stat().st_size
         if path != split_source:
+            draft_covers.pop('split', None)
             split_count.set('')
         split_source, split_source_size = path, size
         split_filename.set(f'{path.name} · {split_size(size)}')
@@ -1219,6 +1558,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
 
     def clear_join_list():
         join_sources.clear()
+        draft_covers.pop('join', None)
         update_join_list()
 
     join_actions = ttk.Frame(join_panel)
@@ -1429,7 +1769,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         listing.column('#0', width=500)
         listing.pack(fill='x', pady=(8, 10))
         for iid in items:
-            listing.insert('', 'end', iid=iid, text=Path(rows[iid]['source']).name)
+            tag = '[可按建议重试] ' if rows[iid]['result'].get('retry') else '[需手动处理] '
+            listing.insert('', 'end', iid=iid, text=tag + Path(rows[iid]['source']).name)
         detail = tk.StringVar()
         ttk.Label(body, textvariable=detail, wraplength=500, justify='left').pack(anchor='w', fill='x')
         buttons = ttk.Frame(body)
@@ -1446,7 +1787,9 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             result = rows[listing.selection()[0]]['result']
             detail.set(result['error']+'\n\n'+result['suggestion'])
             action = result['retry']
-            apply_retry.configure(text='选目录并重试' if action == 'destination' else '按建议重试',
+            retry_label = {'destination': '选目录并重试', 'auto': '允许转码并重试',
+                           'encode': '允许转码并重试'}
+            apply_retry.configure(text=retry_label.get(action, '按建议重试'),
                                   state='normal' if action else 'disabled')
 
         def retry():
@@ -1543,6 +1886,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                         return
                     engine.cancelled.clear()
                     opts = {**opts, 'resource_limits': limits}
+                    cover_frame = opts.pop('cover_frame', None)
+                    auto_cover = opts.pop('auto_cover')
                     for name, value in opts.items():
                         setattr(engine, name, Path(value) if name in ('destination', 'batch_log') and value else value)
                     running_feature[0] = feature
@@ -1553,13 +1898,14 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             events.put(('start', iid, {'source': path, **opts}))
             try:
                 if feature == 'join':
-                    result = join_video(core, engine, opts['join_sources'])
+                    result = join_video(core, engine, opts['join_sources'], cover_frame, auto_cover)
                 elif feature == 'split':
-                    result = split_video(core, engine, path, opts['split_count'], opts['split_recycle'])
+                    result = split_video(core, engine, path, opts['split_count'], opts['split_recycle'],
+                                         cover_frame, auto_cover)
                 elif feature == 'audio':
-                    result = convert_audio(core, engine, path, opts['audio_recycle'])
+                    result = convert_audio(core, engine, path, opts['audio_recycle'], cover_frame)
                 else:
-                    result = engine.convert(path)
+                    result = engine.convert(path, cover_frame, auto_cover)
                 events.put(('done', iid, result))
             except core.Cancelled:
                 engine.log('已取消：'+path)
@@ -1583,7 +1929,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                                            'retry': retry, 'options': opts,
                                            'join_input': exc.path if input_error and not missing else None,
                                            'join_missing': missing,
-                                           'suggestion': suggestion or '查看日志确认原因；文件下载不完整时，请重新下载后用“自动修复”。'}))
+                                           'suggestion': suggestion or '查看日志确认原因。文件下载不完整时，请重新下载后再修复。'}))
             finally:
                 with job_lock:
                     running_feature[0] = None
@@ -1611,6 +1957,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                     row = rows[iid]
                     feature = row['feature']
                     row['result'] = value
+                    row['cover_label'] = '已嵌入' if value.get('has_cover') else SYSTEM_COVER
+                    row.pop('cover_frame', None)
                     measured = value['elapsed_seconds']/max(row['size'], 1)
                     previous = batch_rates.get(row['profile'], measured)
                     batch_rates[row['profile']] = .6*previous+.4*measured
@@ -1653,7 +2001,14 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                         continue
                     row['eta'] = '已完成'
                     label = next((name for name, edge in core.RESOLUTIONS.items() if edge == value.get('resolution')), None)
-                    method = '降至 '+label if label else 'H.264 转换' if value['reencoded_video'] else '视频无损'
+                    if label:
+                        method = '降至 '+label
+                    elif value['reencoded_video']:
+                        method = 'H.264 转换'
+                    elif value['reencoded_audio']:
+                        method = '视频无损 · 音频转码'
+                    else:
+                        method = '音视频无损'
                     row_update(iid, '完成 · '+method, value['elapsed_seconds'])
                     mode = '完整检查' if value['validation_mode'] == 'full' else '快速检查'
                     elapsed = core.Engine._clock(value['elapsed_seconds'])
@@ -1684,6 +2039,13 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                             join_path_check_at = 0
                         log_ui(value['suggestion'], feature)
                     update_activity(feature, status=message, estimate='任务已停止，原文件保留', percent=0)
+                    log_ui(message, feature)
+                elif kind == 'cover':
+                    feature, success, message, embedded = value
+                    if success and iid in rows:
+                        rows[iid]['cover_label'] = '已嵌入' if embedded else SYSTEM_COVER
+                        row_update(iid)
+                    update_activity(feature, status=message)
                     log_ui(message, feature)
                 elif kind == 'info':
                     feature, source = iid
@@ -1759,11 +2121,19 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         statuses = [row['status'] for row in rows.values() if row['feature'] == active_page]
         completed = sum(status.startswith('完成') for status in statuses)
         skipped = sum(status.startswith('已跳过') for status in statuses)
-        failed = statuses.count('失败')
+        failed = sum(status.startswith('失败') for status in statuses)
         waiting = statuses.count('等待开始') + statuses.count('排队中')
         counts = f'{len(statuses)} 个任务 · 完成 {completed} · 跳过 {skipped} · 失败 {failed} · 等待 {waiting}'
         if counts != summary.get():
             summary.set(counts)
+        has_repair_waiting = any(row['feature'] == 'repair' and row['status'] == '等待开始' for row in rows.values())
+        repair_start.configure(state='normal' if has_repair_waiting else 'disabled')
+        has_audio_waiting = any(row['feature'] == 'audio' and row['status'] == '等待开始' for row in rows.values())
+        audio_start.configure(state='normal' if has_audio_waiting else 'disabled')
+        if 'audio' in cover_buttons:
+            has_audio_rows = any(row['feature'] == 'audio' for row in rows.values())
+            for btn in cover_buttons['audio'].values():
+                btn.configure(state='normal' if has_audio_rows else 'disabled')
 
     def start_repair():
         if not submit():
@@ -1786,6 +2156,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         if active_page == 'join':
             join_preview.pause()
         active_page = feature
+        tree.after_idle(layout_table)
         panels[feature].pack(fill='x')
         settings_title.configure(text={'repair': '修复设置', 'resize': '分辨率设置',
                                        'split': '等分设置', 'join': '拼接顺序', 'audio': '音频设置'}[feature])
@@ -1794,8 +2165,6 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         tree.set_children('', *(iid for iid, row in rows.items() if row['feature'] == feature))
         tree.selection_set([iid for iid in selected_tasks[feature] if iid in rows])
         notebook.select(selected_tabs[feature])
-        if feature != 'repair':
-            repair_start.place_forget()
         viewport.yview_moveto(0)
         settings_canvas.yview_moveto(0)
         show_mode()
@@ -1813,7 +2182,6 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         button.pack(side='left', padx=(0, 5 if feature != 'audio' else 0))
         navigation[feature] = button
     ttk.Button(actions, text='添加文件', command=select_files, bootstyle='primary-outline', padding=(7, 6))
-    repair_start = ttk.Button(actions, text='开始修复', command=start_repair, bootstyle='primary', padding=(7, 6))
     for text, action, bs in [
                              ('停止', stop, 'danger-outline'),
                              ('重试失败', retry_failed, 'warning-outline')]:
@@ -1824,6 +2192,33 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
 
     flow_rows = [(header_line, (app_title, tools, appearance), appearance), (bottom, (summary_label, badge_label), badge_label)]
     flow_rows.append((secondary_actions, secondary_actions.winfo_children(), None))
+    cover_bars = {}
+    for feature, panel in panels.items():
+        cover_section = ttk.Frame(panel)
+        if feature == 'repair':
+            cover_section.pack(fill='x', before=options_grid, pady=(0, 8))
+        else:
+            cover_section.pack(fill='x', pady=(8, 0))
+        ttk.Separator(cover_section).pack(fill='x', pady=(0, 8))
+        form_label(cover_section, text='封面设置', pady=(0, 4))
+        cover_help = '选帧模式默认使用首帧。添加视频后可手动选帧。'
+        if feature == 'repair':
+            cover_help = '手动选帧前，关闭“拖入即开始”，再添加和选中任务。'
+        elif feature == 'split':
+            cover_help = '手动选择的封面用于所有分段。未手动选帧时，各段使用自己的首帧。'
+        elif feature == 'join':
+            cover_help = '默认使用拼接结果的首帧。可选中任一片段手动选帧。'
+        elif feature == 'audio':
+            cover_help = '默认使用系统默认封面。可为任务手动选帧或选择图片。'
+        form_label(cover_section, text=cover_help, font=small_font)
+        bar = cover_bars[feature] = ttk.Frame(cover_section)
+        bar.pack(fill='x')
+        cover_buttons[feature] = {}
+        for key, label in modes.items():
+            cover_buttons[feature][key] = ttk.Button(
+                bar, text=label, padding=(5, 6),
+                bootstyle='primary' if key == cover_modes[feature] else 'info-outline',
+                command=lambda feature=feature, mode=key: choose_cover(feature, mode))
     settings_bars = {'repair': dest_buttons, 'resize': resize_buttons, 'join': join_actions}
 
     def draw_pane_divider(event=None):
@@ -1831,7 +2226,11 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         pane_divider.delete('all')
         x = divider_width / 2
         y = pane_divider.winfo_height() / 2
-        color = style.colors.info if root.focus_get() == pane_divider else style.colors.secondary
+        try:
+            focused = root.focus_get()
+        except KeyError:
+            focused = None
+        color = style.colors.info if focused == pane_divider else style.colors.secondary
         pane_divider.create_line(x, y - 14, x, y + 14, fill=color, width=3, capstyle='round')
 
     def set_pane_width(width):
@@ -1871,7 +2270,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             return
 
         settings_width = max(292, options_grid.winfo_reqwidth() + 16,
-                             settings_font.measure('修复方式自动修复（推荐）') + 56)
+                             settings_font.measure('修复方式自动修复（允许转码）') + 56)
         scroll_width = settings_scroll.winfo_reqwidth()
         minimum_right = settings_width + scroll_width
         minimum_left = 296
@@ -1886,9 +2285,11 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             settings_stacked = stacked
             if stacked:
                 pane_divider.grid_remove()
+                body.rowconfigure(0, weight=1, minsize=240)
                 right_panel.grid_configure(row=1, column=0, pady=(14, 0))
             else:
                 pane_divider.grid()
+                body.rowconfigure(0, weight=1, minsize=0)
                 right_panel.grid_configure(row=0, column=2, pady=0)
         full_settings = stacked or active_page == 'join'
         settings_scroll_visible = bool(settings_scroll.winfo_manager())
@@ -1932,6 +2333,9 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         settings_bar = settings_bars.get(active_page)
         if settings_bar is not None and reflow(settings_bar, settings_bar.winfo_children()):
             layout_changed = True
+        cover_bar = cover_bars[active_page]
+        if reflow(cover_bar, cover_bar.winfo_children()):
+            layout_changed = True
         if active_page == 'join':
             paging = len(join_sources) > join_page_size
             hidden = join_summary if paging else join_pager
@@ -1939,8 +2343,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                 hidden.place_forget()
             if reflow(join_submit_bar, (join_start, join_pager if paging else join_summary)):
                 layout_changed = True
-        if reflow(actions, (widget for widget in actions.winfo_children()
-                            if widget != repair_start or active_page == 'repair')):
+        if reflow(actions, actions.winfo_children()):
             layout_changed = True
         for label, limit in ((subtitle, header.winfo_width()), (hardware_label, width),
                              (estimate_label, width), (status_label, width),
@@ -1951,6 +2354,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                 label.configure(wraplength=wraplength)
                 layout_changed = True
 
+        if layout_changed:
+            page.update_idletasks()
         visible_height = viewport.winfo_height()
         height = max(visible_height, page.winfo_reqheight())
         region = (0, 0, width, height)
@@ -1983,7 +2388,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             schedule_layout()
 
     for widget in (viewport, page, right, resource_bar, settings_canvas, header_line, body, footer, actions, join_submit_bar,
-                   *settings_bars.values(),
+                   *settings_bars.values(), *cover_bars.values(),
                    *panels.values(), *[row[0] for row in flow_rows[1:]]):
         widget.bind('<Configure>', on_layout_resize, add='+')
     root.bind('<<ReflowLayout>>', schedule_layout)
@@ -2008,7 +2413,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             return scroll_page(event)
 
     root.bind('<MouseWheel>', wheel_over_page, add='+')
-    tree.bind('<Double-1>', play)
+    tree.bind('<Double-1>', fit_column)
+    root.bind('<<ReflowLayout>>', layout_table, add='+')
     def receive_drop(event):
         if active_dialog is not None or native_dialog_depth or root.grab_current() is not None:
             return 'refuse_drop'
@@ -2066,14 +2472,16 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             path = config_file()
             path.parent.mkdir(parents=True, exist_ok=True)
             payload = {'theme': theme_var.get(), 'font_size': int(font_size.get()), 'mode': MODES[mode_var.get()],
+                       'lossless_default': True,
                        'speed': SPEEDS[speed_var.get()], 'destination': destination_var.get(), 'autostart': autostart.get(),
                        'resize_destination': resize_destination.get(),
                        'pane_fraction': pane_fraction,
+                       'auto_width': auto_width.get(), 'task_widths': {k: tree.column(k,'width') for k in columns},
                        'smart_scan': smart_scan.get(), 'replace_source': replace_source.get(),
                        'fast_replace': fast_replace.get(),
                        'original_name': original_name.get(),
                        'use_gpu': use_gpu.get(), 'auto_close': auto_close.get(), 'full_check_enabled': CHECKS[check_var.get()],
-                       'resource_limits': limits._asdict()}
+                       'resource_limits': limits._asdict(), 'cover_modes': dict(cover_modes, audio='none')}
             temp = path.with_suffix('.tmp')
             temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
             temp.replace(path)
