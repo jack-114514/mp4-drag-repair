@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from video_split import recycle_file
-from video_cover import cover_jpeg
+from video_cover import cover_jpeg, first_frame
 
 
 COVER_TYPES = ('.m4a', '.mp3', '.wav', '.flac', '.opus', '.ogg')
@@ -94,7 +94,7 @@ EXTENSIONS = {
 }
 
 
-def convert_audio(core, engine, input_path, replace=False, cover_frame=None):
+def convert_audio(core, engine, input_path, replace=False, cover_frame=None, *, auto_cover=False):
     source = Path(input_path).resolve()
     started = engine.operation_started = time.monotonic()
     engine.phase_times = []
@@ -110,7 +110,8 @@ def convert_audio(core, engine, input_path, replace=False, cover_frame=None):
 
     engine.on_progress('正在读取音轨', 2)
     info = engine.probe(source)
-    if not core.main_video(info):
+    video = core.main_video(info)
+    if not video:
         raise core.ConversionError('所选文件没有视频轨道，请添加视频文件。')
     tracks = [stream for stream in info.get('streams', []) if stream.get('codec_type') == 'audio']
     if not tracks:
@@ -147,6 +148,11 @@ def convert_audio(core, engine, input_path, replace=False, cover_frame=None):
                 '-map', '0:a:0', '-f', 'null', '-']
         if engine.run_ffmpeg(args, duration, '正在验证音频', 80, 18):
             raise core.ConversionError('生成的音频未通过播放验证。')
+        if auto_cover and not cover_frame and extension in COVER_TYPES:
+            try:
+                cover_frame = first_frame(engine, source, video['index'])
+            except ValueError as exc:
+                engine.log(f'读取视频首帧失败，使用系统默认封面：{exc}')
         if cover_frame:
             engine.on_progress('正在嵌入视频封面', 99)
             set_cover(engine, temp, io.BytesIO(cover_frame))

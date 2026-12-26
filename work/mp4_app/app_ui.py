@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from video_audio import convert_audio, set_cover
-from video_cover import cover_jpeg, replace_video_cover
+from video_cover import cover_jpeg, first_frame, replace_video_cover
 from video_join import JoinInputError, JoinMissingError, join_video
 from video_preview import HoverPreview
 from video_split import MAX_PARTS, split_video
@@ -857,9 +857,11 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             name += f' · {len(row["options"]["join_sources"])} 段'
         feature = row['feature']
         default_cover = SYSTEM_COVER
-        if feature != 'audio':
-            default_cover = {'video': '首帧', 'image': '已选图片' if feature in cover_images else '待选图片',
-                             'none': SYSTEM_COVER}[cover_modes[feature]]
+        cover_mode = cover_modes[feature]
+        if row.get('cover_first') or cover_mode == 'first':
+            default_cover = '首帧'
+        elif feature != 'audio' and cover_mode == 'image':
+            default_cover = '已选图片' if feature in cover_images else '待选图片'
         cover = row.get('cover_label', default_cover)
         tree.item(iid, values=(name, size_text(row['size']), row['status'], row['time'], row.get('eta', '分析后显示'), cover))
     active_run = {}
@@ -894,7 +896,8 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         waiting = available
         cover_mode = cover_modes[feature]
         missing_covers = [row for _, row in waiting
-                          if feature != 'audio' and cover_mode == 'image' and 'cover_frame' not in row]
+                          if feature != 'audio' and cover_mode == 'image'
+                          and 'cover_frame' not in row and not row.get('cover_first')]
         if missing_covers:
             data = cover_images.get(feature) or browse_picture()
             if data is None:
@@ -924,7 +927,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                 failures.pop(iid, None)
                 active_run[iid] = (auto_close.get() and feature == 'repair', None)
                 row.update(options=options, prediction=None, remaining=None, eta='分析后显示', time='—')
-                auto_cover = feature != 'audio' and cover_mode == 'video' and 'cover_frame' not in row
+                auto_cover = 'cover_frame' not in row and (row.get('cover_first', False) or cover_mode == 'first')
                 if 'cover_frame' not in row:
                     row['cover_label'] = '首帧' if auto_cover else SYSTEM_COVER
                 row_update(iid, '排队中')
@@ -1060,13 +1063,15 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
     audio_panel = panels['audio']
     audio_recycle = tk.BooleanVar(value=False)
 
-    modes = {'video': '从视频选帧', 'image': '选择图片', 'none': SYSTEM_COVER}
+    modes = {'manual': '从视频选帧', 'first': '使用首帧', 'image': '选择图片', 'none': SYSTEM_COVER}
     saved_cover_modes = cfg.get('cover_modes', {})
     if not isinstance(saved_cover_modes, dict):
         saved_cover_modes = {}
     cover_modes = {}
     for feature in OPERATIONS:
         mode = 'none' if feature == 'audio' else saved_cover_modes.get(feature, 'none')
+        if mode == 'video':
+            mode = 'first'
         cover_modes[feature] = mode if mode in modes else 'none'
     cover_images = {}
     draft_covers = {}
@@ -1154,13 +1159,14 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             if selected:
                 for key in selected:
                     if rows[key]['status'] in editable:
+                        rows[key].pop('cover_first', None)
                         rows[key].update(settings)
                         row_update(key)
             elif source is not None:
                 draft_covers[feature] = settings
             update_activity(feature, status='封面 · ' + label)
 
-        if mode == 'video':
+        if mode == 'manual':
             if source is not None and len(selected) <= 1:
                 if not source.is_file():
                     path = native_dialog(filedialog.askopenfilename, title='选择用于取帧的视频',
@@ -1169,17 +1175,23 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                         return
                     source = Path(path)
                 pick_frame(source, lambda data: accept(data, '视频帧'))
-            elif feature == 'audio':
-                update_activity(feature, status='请选择一条视频任务，再手动选帧')
             else:
-                draft_covers.pop(feature, None)
-                remember_cover(feature, mode)
-                for key in selected:
-                    if rows[key]['status'] in editable:
-                        rows[key].pop('cover_frame', None)
-                        rows[key].pop('cover_label', None)
-                        row_update(key)
-                update_activity(feature, status='默认使用首帧，可选中单条任务手动选帧')
+                update_activity(feature, status='请选择一条视频任务，再手动选帧')
+        elif mode == 'first':
+            if output and not source.is_file():
+                update_activity(feature, status='找不到用于提取首帧的源视频')
+                return
+            draft_covers.pop(feature, None)
+            for key in selected:
+                if rows[key]['status'] in editable:
+                    rows[key].pop('cover_frame', None)
+                    rows[key].pop('cover_label', None)
+                    rows[key]['cover_first'] = True
+            remember_cover(feature, mode)
+            if output:
+                save_cover(iid, feature, Path(output), None, frame_source=source)
+            else:
+                update_activity(feature, status='封面 · 使用首帧')
         elif mode == 'image':
             data = browse_picture()
             if data:
@@ -1187,7 +1199,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
         else:
             accept(None, SYSTEM_COVER)
 
-    def save_cover(iid, feature, output, data):
+    def save_cover(iid, feature, output, data, frame_source=None):
         inspection_running.set()
         inspector.cancelled.clear()
         inspector.resource_limits = limits
@@ -1195,13 +1207,14 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
 
         def write_cover():
             try:
+                image = first_frame(inspector, frame_source) if frame_source is not None else data
                 if feature == 'audio':
-                    set_cover(inspector, output, io.BytesIO(data) if data else None)
+                    set_cover(inspector, output, io.BytesIO(image) if image else None)
                 else:
-                    jpeg = cover_jpeg(io.BytesIO(data))[0] if data else None
+                    jpeg = cover_jpeg(io.BytesIO(image))[0] if image else None
                     replace_video_cover(inspector, output, jpeg)
-                events.put(('cover', iid, (feature, True, ('封面已保存 · ' if data else '已恢复系统默认封面 · ')
-                                           + output.name, bool(data))))
+                events.put(('cover', iid, (feature, True, ('封面已保存 · ' if image else '已恢复系统默认封面 · ')
+                                           + output.name, bool(image))))
             except Exception as exc:
                 events.put(('cover', iid, (feature, False, '封面保存失败 · ' + str(exc), False)))
             finally:
@@ -1903,7 +1916,7 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
                     result = split_video(core, engine, path, opts['split_count'], opts['split_recycle'],
                                          cover_frame, auto_cover)
                 elif feature == 'audio':
-                    result = convert_audio(core, engine, path, opts['audio_recycle'], cover_frame)
+                    result = convert_audio(core, engine, path, opts['audio_recycle'], cover_frame, auto_cover=auto_cover)
                 else:
                     result = engine.convert(path, cover_frame, auto_cover)
                 events.put(('done', iid, result))
@@ -2201,15 +2214,15 @@ def run_gui(core, initial_files, smoke_seconds=None, result_file=None, smoke_can
             cover_section.pack(fill='x', pady=(8, 0))
         ttk.Separator(cover_section).pack(fill='x', pady=(0, 8))
         form_label(cover_section, text='封面设置', pady=(0, 4))
-        cover_help = '选帧模式默认使用首帧。添加视频后可手动选帧。'
+        cover_help = '可自动取首帧，也可添加视频后手动选帧。'
         if feature == 'repair':
             cover_help = '手动选帧前，关闭“拖入即开始”，再添加和选中任务。'
         elif feature == 'split':
-            cover_help = '手动选择的封面用于所有分段。未手动选帧时，各段使用自己的首帧。'
+            cover_help = '使用首帧时，各段取自己的首帧。手动选择的封面用于所有分段。'
         elif feature == 'join':
-            cover_help = '默认使用拼接结果的首帧。可选中任一片段手动选帧。'
+            cover_help = '使用首帧时，从拼接结果取帧。也可选中任一片段手动选帧。'
         elif feature == 'audio':
-            cover_help = '默认使用系统默认封面。可为任务手动选帧或选择图片。'
+            cover_help = '默认使用系统默认封面。可主动选用首帧、手动选帧或选择图片。'
         form_label(cover_section, text=cover_help, font=small_font)
         bar = cover_bars[feature] = ttk.Frame(cover_section)
         bar.pack(fill='x')
